@@ -129,7 +129,13 @@ impl Collector {
         }
     }
     fn event(&mut self, v: Value) {
-        if v["type"] == "error" || v["type"] == "response.failed" || v["error"].is_object() {
+        if v["type"] == "error"
+            || v["type"] == "response.failed"
+            || v["error"].is_object()
+            || v.pointer("/base_resp/status_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+        {
             self.failed = true;
         }
         if let Some(id) = v
@@ -154,6 +160,18 @@ impl Collector {
                 .extend(fields.clone());
             self.usage = Usage::from_json(&self.usage_json, self.native);
         }
+        if let Some(chars) = v
+            .pointer("/extra_info/usage_characters")
+            .and_then(Value::as_u64)
+        {
+            if !self.usage_json.is_object() {
+                self.usage_json = serde_json::json!({});
+            }
+            self.usage_json
+                .as_object_mut()
+                .unwrap()
+                .insert("usage_characters".into(), serde_json::json!(chars));
+        }
         if let Some(reason) = v
             .pointer("/choices/0/finish_reason")
             .or_else(|| v.pointer("/delta/stop_reason"))
@@ -173,9 +191,12 @@ impl Collector {
         {
             self.finish_reason = Some(reason.into());
         }
+        let minimax_sse_done = v.pointer("/data/status").and_then(Value::as_u64) == Some(2)
+            && v.get("base_resp").is_some_and(Value::is_object);
         if v["type"] == "message_stop"
             || v["type"] == "response.completed"
             || v["type"] == "response.incomplete"
+            || minimax_sse_done
             || matches!(
                 v["type"].as_str(),
                 Some(
@@ -203,6 +224,15 @@ impl Collector {
             ]
             .contains(&t)
         });
+        let minimax_audio = v
+            .pointer("/data/audio")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let glm_tts_audio = delta.is_some_and(|d| {
+            d.get("return_sample_rate").is_some()
+                && d["content"].as_str().is_some_and(|s| !s.is_empty())
+        }) || (v.get("return_sample_rate").is_some()
+            && v["content"].as_str().is_some_and(|s| !s.is_empty()));
         if delta.is_some_and(|d| {
             [
                 "content",
@@ -216,6 +246,8 @@ impl Collector {
                 || d["tool_calls"].is_array()
         }) || v.pointer("/content_block/type") == Some(&Value::String("tool_use".into()))
             || responses_delta
+            || minimax_audio
+            || glm_tts_audio
         {
             self.first_token = true;
         }
@@ -368,5 +400,50 @@ mod tests {
         assert!(sse.first_token && sse.ended && !sse.failed);
         assert_eq!(sse.usage.input, Some(10));
         assert_eq!(sse.usage.output, Some(2));
+    }
+    #[test]
+    fn minimax_and_glm_tts_streams_and_tokenizer_estimates() {
+        // MiniMax SSE TTS: data.audio -> first_token, data.status == 2 + base_resp -> ended, usage_characters preserved without token mapping
+        let mut mm = Collector::new(false, true);
+        mm.feed(
+            b"data: {\"data\":{\"audio\":\"494433\",\"status\":1},\"trace_id\":\"t1\"}\n\ndata: {\"data\":{\"audio\":\"\",\"status\":2},\"extra_info\":{\"usage_characters\":55},\"base_resp\":{\"status_code\":0,\"status_msg\":\"success\"}}\n\n",
+        );
+        mm.finish();
+        assert_eq!(mm.parse_errors, 0);
+        assert!(mm.first_token && mm.ended && !mm.failed);
+        assert_eq!(mm.usage_json["usage_characters"], 55);
+        assert!(mm.usage.input.is_none());
+        assert!(mm.usage.output.is_none());
+
+        // MiniMax non-zero base_resp.status_code -> failed
+        let mut mm_err = Collector::new(false, false);
+        mm_err.feed(
+            b"{\"base_resp\":{\"status_code\":2061,\"status_msg\":\"token plan not support model\"}}",
+        );
+        mm_err.finish();
+        assert!(mm_err.failed);
+
+        // GLM TTS SSE: choices[0].delta with return_sample_rate + content -> first_token
+        let mut glm_tts = Collector::new(false, true);
+        glm_tts.feed(
+            b"data: {\"choices\":[{\"delta\":{\"return_sample_rate\":24000,\"content\":\"AAAA\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        glm_tts.finish();
+        assert!(glm_tts.first_token && glm_tts.ended && !glm_tts.failed);
+
+        // Kimi tokenizer estimate & Anthropic count_tokens do not populate billed token columns
+        let mut kimi_tok = Collector::new(false, false);
+        kimi_tok.feed(b"{\"data\":{\"total_tokens\":42}}");
+        kimi_tok.finish();
+        assert!(kimi_tok.ended && !kimi_tok.failed);
+        assert!(kimi_tok.usage.input.is_none());
+        assert!(kimi_tok.usage.output.is_none());
+
+        let mut ant_tok = Collector::new(true, false);
+        ant_tok.feed(b"{\"input_tokens\":42}");
+        ant_tok.finish();
+        assert!(ant_tok.ended && !ant_tok.failed);
+        assert!(ant_tok.usage.input.is_none());
+        assert!(ant_tok.usage.output.is_none());
     }
 }

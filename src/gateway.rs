@@ -212,6 +212,11 @@ pub fn router(app: App) -> Router {
             "/p/{prefix}/v1/realtime",
             get(crate::realtime::handle_provider_ws),
         )
+        .route("/ws/v1/t2a_v2", get(crate::realtime::handle_minimax_tts_ws))
+        .route(
+            "/p/{prefix}/ws/v1/t2a_v2",
+            get(crate::realtime::handle_provider_minimax_tts_ws),
+        )
         .fallback(axum::routing::any(handle))
         .with_state(app)
 }
@@ -219,7 +224,9 @@ pub fn router(app: App) -> Router {
 #[derive(Debug, PartialEq, Eq)]
 enum EndpointKind {
     ModelsList,
-    Messages,
+    Messages {
+        count_tokens: bool,
+    },
     ChatCompletions,
     Responses,
     ModelJson {
@@ -231,6 +238,18 @@ enum EndpointKind {
     ResourceProxy {
         proto: &'static str,
     },
+}
+
+fn is_single_segment(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains('/')
+}
+
+fn is_two_segments(s: &str) -> bool {
+    let mut parts = s.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), None) if is_single_segment(a) && is_single_segment(b)
+    )
 }
 
 fn valid_prefix_str(s: &str) -> bool {
@@ -286,19 +305,49 @@ fn classify_endpoint(
         ("GET", s) if s.starts_with("models/") && s.len() > "models/".len() => {
             Some(EndpointKind::ResourceProxy { proto: "openai" })
         }
-        ("POST", "messages") if path_prefix.is_none() => Some(EndpointKind::Messages),
+        ("POST", "messages") if path_prefix.is_none() => Some(EndpointKind::Messages {
+            count_tokens: false,
+        }),
+        ("POST", "messages/count_tokens") if path_prefix.is_none() => {
+            Some(EndpointKind::Messages { count_tokens: true })
+        }
         ("POST", "chat/completions") => Some(EndpointKind::ChatCompletions),
         ("POST", "responses") => Some(EndpointKind::Responses),
-        ("POST", "completions") => Some(EndpointKind::ModelJson {
+        ("POST", "completions" | "beta/completions") => Some(EndpointKind::ModelJson {
             proto: "openai",
             apply_max_tokens: true,
             model_optional_with_provider: false,
         }),
-        ("POST", "embeddings" | "images/generations" | "audio/speech" | "moderations") => {
+        (
+            "POST",
+            "embeddings"
+            | "images/generations"
+            | "audio/speech"
+            | "moderations"
+            | "videos/generations"
+            | "images/generations-async"
+            | "layout_parsing"
+            | "tokenizer"
+            | "rerank"
+            | "voice/clone"
+            | "t2a_v2"
+            | "t2a_async_v2"
+            | "voice_clone"
+            | "music_generation"
+            | "image_generation"
+            | "video_generation"
+            | "tokenizers/estimate-token-count"
+            | "caching",
+        ) => Some(EndpointKind::ModelJson {
+            proto: "openai",
+            apply_max_tokens: false,
+            model_optional_with_provider: false,
+        }),
+        ("POST", "voice_design" | "lyrics_generation" | "video_template_generation") => {
             Some(EndpointKind::ModelJson {
                 proto: "openai",
                 apply_max_tokens: false,
-                model_optional_with_provider: false,
+                model_optional_with_provider: true,
             })
         }
         (
@@ -321,38 +370,91 @@ fn classify_endpoint(
         ("POST", "realtime/calls") => Some(EndpointKind::ResourceProxy {
             proto: "openai-realtime",
         }),
-        ("GET" | "POST", "files") => Some(EndpointKind::ResourceProxy { proto: "openai" }),
-        ("GET" | "DELETE", s)
-            if s.strip_prefix("files/")
-                .is_some_and(|r| !r.is_empty() && !r.contains('/')) =>
+        // DeepSeek tools (no model field; multipart order preserved by ResourceProxy)
+        ("POST", "tools/tts" | "tools/asr" | "tools/ocr" | "tools/search" | "tools/fetch") => {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        // GLM / BigModel & Z.AI non-model resource endpoints
+        ("GET", s)
+            if s.strip_prefix("async-result/")
+                .is_some_and(is_single_segment) =>
         {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("GET", s)
+            if s.strip_prefix("videos/generations/")
+                .is_some_and(is_single_segment) =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        (
+            "POST",
+            "web_search"
+            | "reader"
+            | "files/parser/create"
+            | "files/parser/sync"
+            | "files/ocr"
+            | "voice/delete",
+        ) => Some(EndpointKind::ResourceProxy { proto: "openai" }),
+        ("GET", "voice/list") => Some(EndpointKind::ResourceProxy { proto: "openai" }),
+        ("GET", s)
+            if s.strip_prefix("files/parser/result/")
+                .is_some_and(is_two_segments) =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        // MiniMax non-model resource endpoints
+        ("POST", "get_voice" | "delete_voice" | "files/upload" | "files/delete") => {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        (
+            "GET",
+            "files/list"
+            | "files/retrieve"
+            | "files/retrieve_content"
+            | "query/t2a_async_query_v2"
+            | "query/video_generation"
+            | "query/video_template_generation",
+        ) => Some(EndpointKind::ResourceProxy { proto: "openai" }),
+        // Kimi / Moonshot caching resource endpoints
+        ("GET", "caching") => Some(EndpointKind::ResourceProxy { proto: "openai" }),
+        ("GET" | "PATCH" | "DELETE", s)
+            if s.strip_prefix("caching/").is_some_and(is_single_segment) =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("GET" | "POST" | "DELETE", "caching/refs/tags") => {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("GET" | "POST" | "DELETE", s)
+            if s.strip_prefix("caching/refs/tags/")
+                .is_some_and(is_single_segment) =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("GET" | "POST", "files") => Some(EndpointKind::ResourceProxy { proto: "openai" }),
+        ("GET" | "DELETE", s) if s.strip_prefix("files/").is_some_and(is_single_segment) => {
             Some(EndpointKind::ResourceProxy { proto: "openai" })
         }
         ("GET", s)
             if s.strip_prefix("files/")
                 .and_then(|r| r.strip_suffix("/content"))
-                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+                .is_some_and(is_single_segment) =>
         {
             Some(EndpointKind::ResourceProxy { proto: "openai" })
         }
         ("GET" | "POST", "batches") => Some(EndpointKind::ResourceProxy { proto: "openai" }),
-        ("GET", s)
-            if s.strip_prefix("batches/")
-                .is_some_and(|r| !r.is_empty() && !r.contains('/')) =>
-        {
+        ("GET", s) if s.strip_prefix("batches/").is_some_and(is_single_segment) => {
             Some(EndpointKind::ResourceProxy { proto: "openai" })
         }
         ("POST", s)
             if s.strip_prefix("batches/")
                 .and_then(|r| r.strip_suffix("/cancel"))
-                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+                .is_some_and(is_single_segment) =>
         {
             Some(EndpointKind::ResourceProxy { proto: "openai" })
         }
-        ("GET" | "DELETE", s)
-            if s.strip_prefix("responses/")
-                .is_some_and(|r| !r.is_empty() && !r.contains('/')) =>
-        {
+        ("GET" | "DELETE", s) if s.strip_prefix("responses/").is_some_and(is_single_segment) => {
             Some(EndpointKind::ResourceProxy {
                 proto: "openai-responses",
             })
@@ -360,7 +462,7 @@ fn classify_endpoint(
         ("POST", s)
             if s.strip_prefix("responses/")
                 .and_then(|r| r.strip_suffix("/cancel"))
-                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+                .is_some_and(is_single_segment) =>
         {
             Some(EndpointKind::ResourceProxy {
                 proto: "openai-responses",
@@ -369,7 +471,7 @@ fn classify_endpoint(
         ("GET", s)
             if s.strip_prefix("responses/")
                 .and_then(|r| r.strip_suffix("/input_items"))
-                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+                .is_some_and(is_single_segment) =>
         {
             Some(EndpointKind::ResourceProxy {
                 proto: "openai-responses",
@@ -392,7 +494,21 @@ fn classify_endpoint(
 
 fn build_upstream_url(base_url: &str, subpath: &str, query: Option<&str>) -> Result<String> {
     let base = reqwest::Url::parse(base_url)?;
-    let mut url = format!("{}/{}", base_url.trim_end_matches('/'), subpath);
+    if !base.username().is_empty() || base.password().is_some() {
+        return Err("INVALID_PATH".into());
+    }
+    let origin = base.origin().ascii_serialization();
+    let mut url = if base.host_str() == Some("api.deepseek.com") {
+        if subpath == "completions" || subpath == "beta/completions" {
+            format!("{origin}/beta/completions")
+        } else if subpath.starts_with("tools/") {
+            format!("{origin}/v1/{subpath}")
+        } else {
+            format!("{}/{}", base_url.trim_end_matches('/'), subpath)
+        }
+    } else {
+        format!("{}/{}", base_url.trim_end_matches('/'), subpath)
+    };
     if let Some(q) = query.filter(|s| !s.is_empty()) {
         if q.contains('#') || q.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err("INVALID_QUERY".into());
@@ -404,6 +520,8 @@ fn build_upstream_url(base_url: &str, subpath: &str, query: Option<&str>) -> Res
     if parsed.scheme() != base.scheme()
         || parsed.host_str() != base.host_str()
         || parsed.port_or_known_default() != base.port_or_known_default()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
     {
         return Err("INVALID_PATH".into());
     }
@@ -508,12 +626,30 @@ fn valid_openai_beta(beta: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_,.-=".contains(&b))
 }
 
+fn build_upstream_url_recorded(
+    trace: &mut Option<Flight>,
+    native: bool,
+    base_url: &str,
+    subpath: &str,
+    query: Option<&str>,
+) -> std::result::Result<String, Box<Response>> {
+    build_upstream_url(base_url, subpath, query).map_err(|e| {
+        let code = if e.to_string() == "INVALID_QUERY" {
+            "INVALID_QUERY"
+        } else {
+            "INVALID_PATH"
+        };
+        Box::new(recorded_error(trace, native, 400, code))
+    })
+}
+
 async fn handle(State(app): State<App>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let req_query = req.uri().query().map(String::from);
     let method = req.method().as_str().to_string();
     let h = req.headers().clone();
     let preliminary_native = path == "/v1/messages"
+        || path == "/v1/messages/count_tokens"
         || h.contains_key("anthropic-version")
         || h.contains_key("x-api-key");
     if !check_loopback_headers(&h, app.port) {
@@ -545,12 +681,12 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         None => return err(preliminary_native, 404, "ENDPOINT_NOT_SUPPORTED"),
     };
 
-    let native = matches!(endpoint, EndpointKind::Messages)
+    let native = matches!(endpoint, EndpointKind::Messages { .. })
         || (matches!(endpoint, EndpointKind::ModelsList)
             && (h.contains_key("anthropic-version") || h.contains_key("x-api-key")));
 
     let telemetry_proto = match endpoint {
-        EndpointKind::Messages => Some("anthropic"),
+        EndpointKind::Messages { .. } => Some("anthropic"),
         EndpointKind::Responses => Some("openai-responses"),
         EndpointKind::ModelJson { proto, .. } | EndpointKind::ResourceProxy { proto } => {
             Some(proto)
@@ -636,7 +772,7 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
 
     let (provider_id, provider, upstream_url, forward_body, streaming) = match endpoint {
         EndpointKind::ModelsList => unreachable!(),
-        EndpointKind::Messages | EndpointKind::ChatCompletions | EndpointKind::Responses => {
+        EndpointKind::Messages { .. } | EndpointKind::ChatCompletions | EndpointKind::Responses => {
             if !header(&h, "content-type").is_some_and(|s| s.starts_with("application/json")) {
                 return recorded_error(&mut trace, native, 415, "JSON_REQUIRED");
             }
@@ -659,7 +795,8 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 t.request_body(&body);
             }
 
-            let messages = matches!(endpoint, EndpointKind::Messages);
+            let count_tokens = matches!(endpoint, EndpointKind::Messages { count_tokens: true });
+            let messages = matches!(endpoint, EndpointKind::Messages { .. });
             let responses = matches!(endpoint, EndpointKind::Responses);
             let raw_model = body["model"].as_str().unwrap_or("").to_string();
 
@@ -705,19 +842,25 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 {
                     return recorded_error(&mut trace, native, 400, "INVALID_RESPONSES_REQUEST");
                 }
+            } else if count_tokens {
+                if !body["messages"].as_array().is_some_and(|a| !a.is_empty())
+                    || body.get("stream").is_some_and(|v| v != false)
+                {
+                    return recorded_error(&mut trace, native, 400, "INVALID_MESSAGES_REQUEST");
+                }
             } else if !body["messages"].as_array().is_some_and(|a| !a.is_empty())
                 || body.get("stream").is_some_and(|v| !v.is_boolean())
             {
                 return recorded_error(&mut trace, native, 400, "INVALID_CHAT_REQUEST");
             }
-            if messages && normalize(&mut body).is_err() {
+            if messages && !count_tokens && normalize(&mut body).is_err() {
                 return recorded_error(&mut trace, native, 400, "INVALID_MESSAGES_REQUEST");
             }
             if let Some(t) = &mut trace {
                 t.stage("routed");
             }
             let url = if messages {
-                match config::anthropic(&prov) {
+                let anthropic_url = match config::anthropic(&prov) {
                     Ok(Some(v)) => v,
                     _ => {
                         return recorded_error(
@@ -727,22 +870,34 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                             "ANTHROPIC_NOT_SUPPORTED_BY_PROVIDER",
                         );
                     }
+                };
+                if count_tokens {
+                    let count_base = anthropic_url
+                        .strip_suffix("/messages")
+                        .unwrap_or(&anthropic_url);
+                    match build_upstream_url_recorded(
+                        &mut trace,
+                        native,
+                        count_base,
+                        "messages/count_tokens",
+                        req_query.as_deref(),
+                    ) {
+                        Ok(u) => u,
+                        Err(resp) => return *resp,
+                    }
+                } else {
+                    anthropic_url
                 }
             } else {
-                match build_upstream_url(
+                match build_upstream_url_recorded(
+                    &mut trace,
+                    native,
                     prov["baseURL"].as_str().unwrap(),
                     &subpath,
                     req_query.as_deref(),
                 ) {
                     Ok(u) => u,
-                    Err(e) => {
-                        let code = if e.to_string() == "INVALID_PATH" {
-                            "INVALID_PATH"
-                        } else {
-                            "INVALID_QUERY"
-                        };
-                        return recorded_error(&mut trace, native, 400, code);
-                    }
+                    Err(resp) => return *resp,
                 }
             };
 
@@ -760,6 +915,8 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 } else if let Some(max) = ceiling {
                     body["max_output_tokens"] = json!(max);
                 }
+                body["model"] = json!(upstream_model_id);
+            } else if count_tokens {
                 body["model"] = json!(upstream_model_id);
             } else {
                 let requested = if messages {
@@ -790,7 +947,7 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 body["model"] = json!(upstream_model_id);
                 body.as_object_mut().unwrap().remove("store");
             }
-            let streaming = body["stream"] == true;
+            let streaming = !count_tokens && body["stream"] == true;
             if let Some(t) = &mut trace {
                 t.forwarded(&pid, &body);
             }
@@ -871,13 +1028,15 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 t.stage("routed");
                 t.forwarded(&pid, &body);
             }
-            let url = match build_upstream_url(
+            let url = match build_upstream_url_recorded(
+                &mut trace,
+                native,
                 prov["baseURL"].as_str().unwrap(),
                 &subpath,
                 req_query.as_deref(),
             ) {
                 Ok(u) => u,
-                Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_PATH"),
+                Err(resp) => return *resp,
             };
             let streaming = body["stream"] == true;
             (pid, prov, url, ForwardBody::Json(body), streaming)
@@ -935,13 +1094,15 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 t.stage("routed");
                 t.forwarded(&pid, &rewritten.summary);
             }
-            let url = match build_upstream_url(
+            let url = match build_upstream_url_recorded(
+                &mut trace,
+                native,
                 prov["baseURL"].as_str().unwrap(),
                 &subpath,
                 req_query.as_deref(),
             ) {
                 Ok(u) => u,
-                Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_PATH"),
+                Err(resp) => return *resp,
             };
             (
                 pid,
@@ -995,13 +1156,15 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 t.stage("routed");
                 t.forwarded(&pid, &meta);
             }
-            let url = match build_upstream_url(
+            let url = match build_upstream_url_recorded(
+                &mut trace,
+                native,
                 prov["baseURL"].as_str().unwrap(),
                 &subpath,
                 req_query.as_deref(),
             ) {
                 Ok(u) => u,
-                Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_PATH"),
+                Err(resp) => return *resp,
             };
             (
                 pid,
@@ -1053,11 +1216,12 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         Err(e) => return transport_error(&mut trace, native, 503, &e, proxy_configured),
     };
 
-    let messages = matches!(endpoint, EndpointKind::Messages);
+    let messages = matches!(endpoint, EndpointKind::Messages { .. });
     let native_api_key = messages && !config::anthropic_bearer(&provider);
     let req_method = match method.as_str() {
         "GET" => reqwest::Method::GET,
         "DELETE" => reqwest::Method::DELETE,
+        "PATCH" => reqwest::Method::PATCH,
         _ => reqwest::Method::POST,
     };
     let mut request = client.request(req_method, url).header(
@@ -2176,6 +2340,833 @@ mod tests {
         let v: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(v["error"]["code"], "MODEL_DISABLED");
+
+        server.abort();
+    }
+
+    #[test]
+    fn classify_endpoint_and_build_upstream_url_cover_providers_and_reject_unsafe_paths() {
+        // DeepSeek
+        assert_eq!(
+            classify_endpoint("POST", None, false, "completions"),
+            Some(EndpointKind::ModelJson {
+                proto: "openai",
+                apply_max_tokens: true,
+                model_optional_with_provider: false,
+            })
+        );
+        assert_eq!(
+            classify_endpoint("POST", None, false, "beta/completions"),
+            Some(EndpointKind::ModelJson {
+                proto: "openai",
+                apply_max_tokens: true,
+                model_optional_with_provider: false,
+            })
+        );
+        for tool in [
+            "tools/tts",
+            "tools/asr",
+            "tools/ocr",
+            "tools/search",
+            "tools/fetch",
+        ] {
+            assert_eq!(
+                classify_endpoint("POST", Some("deepseek"), false, tool),
+                Some(EndpointKind::ResourceProxy { proto: "openai" })
+            );
+        }
+        assert_eq!(
+            classify_endpoint("GET", Some("deepseek"), false, "user/balance"),
+            None
+        );
+
+        assert_eq!(
+            build_upstream_url("https://api.deepseek.com", "completions", None).unwrap(),
+            "https://api.deepseek.com/beta/completions"
+        );
+        assert_eq!(
+            build_upstream_url("https://api.deepseek.com/v1", "completions", None).unwrap(),
+            "https://api.deepseek.com/beta/completions"
+        );
+        assert_eq!(
+            build_upstream_url("https://api.deepseek.com/v1", "beta/completions", None).unwrap(),
+            "https://api.deepseek.com/beta/completions"
+        );
+        assert_eq!(
+            build_upstream_url("https://api.deepseek.com", "tools/ocr", None).unwrap(),
+            "https://api.deepseek.com/v1/tools/ocr"
+        );
+        assert_eq!(
+            build_upstream_url("https://api.deepseek.com/v1", "tools/tts", None).unwrap(),
+            "https://api.deepseek.com/v1/tools/tts"
+        );
+        assert_eq!(
+            build_upstream_url("https://api.openai.com/v1", "completions", None).unwrap(),
+            "https://api.openai.com/v1/completions"
+        );
+        assert!(
+            build_upstream_url("https://user:pass@api.deepseek.com", "tools/tts", None).is_err()
+        );
+        assert!(
+            build_upstream_url("https://api.deepseek.com", "tools/tts", Some("a=1#frag")).is_err()
+        );
+
+        // GLM / BigModel & Z.AI + separate billing routes
+        for ep in [
+            "videos/generations",
+            "images/generations-async",
+            "layout_parsing",
+            "tokenizer",
+            "rerank",
+            "voice/clone",
+        ] {
+            assert_eq!(
+                classify_endpoint("POST", None, false, ep),
+                Some(EndpointKind::ModelJson {
+                    proto: "openai",
+                    apply_max_tokens: false,
+                    model_optional_with_provider: false,
+                })
+            );
+        }
+        for (method, ep) in [
+            ("GET", "async-result/task_1"),
+            ("GET", "videos/generations/vid_1"),
+            ("POST", "web_search"),
+            ("POST", "reader"),
+            ("POST", "files/parser/create"),
+            ("POST", "files/parser/sync"),
+            ("POST", "files/ocr"),
+            ("GET", "files/parser/result/task_1/text"),
+            ("GET", "voice/list"),
+            ("POST", "voice/delete"),
+        ] {
+            assert_eq!(
+                classify_endpoint(method, Some("glm-paas"), false, ep),
+                Some(EndpointKind::ResourceProxy { proto: "openai" })
+            );
+        }
+        for bad_glm in [
+            ("GET", "async-result/a/b"),
+            ("GET", "videos/generations/a/b"),
+            ("GET", "files/parser/result/task_1"),
+            ("GET", "files/parser/result/task_1/text/extra"),
+            ("GET", "files/parser/result//text"),
+        ] {
+            assert_eq!(
+                classify_endpoint(bad_glm.0, Some("glm-paas"), false, bad_glm.1),
+                None
+            );
+        }
+        assert_eq!(
+            build_upstream_url(
+                "https://open.bigmodel.cn/api/coding/paas/v4",
+                "chat/completions",
+                None
+            )
+            .unwrap(),
+            "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            build_upstream_url(
+                "https://api.z.ai/api/coding/paas/v4",
+                "chat/completions",
+                None
+            )
+            .unwrap(),
+            "https://api.z.ai/api/coding/paas/v4/chat/completions"
+        );
+
+        // MiniMax
+        for ep in [
+            "t2a_v2",
+            "t2a_async_v2",
+            "voice_clone",
+            "music_generation",
+            "image_generation",
+            "video_generation",
+        ] {
+            assert_eq!(
+                classify_endpoint("POST", None, false, ep),
+                Some(EndpointKind::ModelJson {
+                    proto: "openai",
+                    apply_max_tokens: false,
+                    model_optional_with_provider: false,
+                })
+            );
+        }
+        for ep in [
+            "voice_design",
+            "lyrics_generation",
+            "video_template_generation",
+        ] {
+            assert_eq!(
+                classify_endpoint("POST", Some("minimax"), false, ep),
+                Some(EndpointKind::ModelJson {
+                    proto: "openai",
+                    apply_max_tokens: false,
+                    model_optional_with_provider: true,
+                })
+            );
+        }
+        for (method, ep) in [
+            ("POST", "get_voice"),
+            ("POST", "delete_voice"),
+            ("POST", "files/upload"),
+            ("POST", "files/delete"),
+            ("GET", "files/list"),
+            ("GET", "files/retrieve"),
+            ("GET", "files/retrieve_content"),
+            ("GET", "query/t2a_async_query_v2"),
+            ("GET", "query/video_generation"),
+            ("GET", "query/video_template_generation"),
+        ] {
+            assert_eq!(
+                classify_endpoint(method, Some("minimax"), false, ep),
+                Some(EndpointKind::ResourceProxy { proto: "openai" })
+            );
+        }
+
+        // Kimi / Moonshot + separate billing routes
+        for ep in ["tokenizers/estimate-token-count", "caching"] {
+            assert_eq!(
+                classify_endpoint("POST", None, false, ep),
+                Some(EndpointKind::ModelJson {
+                    proto: "openai",
+                    apply_max_tokens: false,
+                    model_optional_with_provider: false,
+                })
+            );
+        }
+        for (method, ep) in [
+            ("GET", "caching"),
+            ("GET", "caching/c_1"),
+            ("PATCH", "caching/c_1"),
+            ("DELETE", "caching/c_1"),
+            ("GET", "caching/refs/tags"),
+            ("POST", "caching/refs/tags"),
+            ("DELETE", "caching/refs/tags"),
+            ("GET", "caching/refs/tags/v1"),
+            ("POST", "caching/refs/tags/v1"),
+            ("DELETE", "caching/refs/tags/v1"),
+        ] {
+            assert_eq!(
+                classify_endpoint(method, Some("moonshot"), false, ep),
+                Some(EndpointKind::ResourceProxy { proto: "openai" })
+            );
+        }
+        assert_eq!(
+            classify_endpoint("POST", None, false, "messages/count_tokens"),
+            Some(EndpointKind::Messages { count_tokens: true })
+        );
+        assert_eq!(
+            classify_endpoint("POST", Some("kimi"), false, "messages/count_tokens"),
+            None
+        );
+        for bad_kimi in [
+            ("GET", "caching/a/b"),
+            ("PATCH", "caching/refs/tags/a/b"),
+            ("DELETE", "caching/refs/tags/.."),
+            ("GET", "users/me/balance"),
+            ("GET", "coding/v1/usages"),
+            ("GET", "usages"),
+        ] {
+            assert_eq!(
+                classify_endpoint(bad_kimi.0, Some("moonshot"), false, bad_kimi.1),
+                None
+            );
+        }
+        assert_eq!(
+            build_upstream_url("https://api.kimi.com/coding/v1", "chat/completions", None).unwrap(),
+            "https://api.kimi.com/coding/v1/chat/completions"
+        );
+        assert_eq!(
+            build_upstream_url(
+                "https://api.moonshot.cn/v1",
+                "tokenizers/estimate-token-count",
+                None
+            )
+            .unwrap(),
+            "https://api.moonshot.cn/v1/tokenizers/estimate-token-count"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_chat_providers_proxy_patch_multipart_sse_binary_and_record_telemetry() {
+        let d = tempfile::tempdir().unwrap();
+        config::init(d.path()).unwrap();
+        let ds_key = d.path().join("ds.key");
+        let glm_key = d.path().join("glm.key");
+        let mm_key = d.path().join("mm.key");
+        let kimi_key = d.path().join("kimi.key");
+        config::write(&ds_key, b"DS_FIXTURE").unwrap();
+        config::write(&glm_key, b"GLM_FIXTURE").unwrap();
+        config::write(&mm_key, b"MM_FIXTURE").unwrap();
+        config::write(&kimi_key, b"KIMI_FIXTURE").unwrap();
+        config::save(
+            &d.path().join("providers.json"),
+            &json!({
+                "providers": {
+                    "local-deepseek": {
+                        "prefix": "deepseek",
+                        "enabled": true,
+                        "baseURL": "https://api.deepseek.com",
+                        "keyFile": ds_key,
+                        "models": [{"id": "deepseek-flash", "maxTokens": 128}]
+                    },
+                    "local-glm-paas": {
+                        "prefix": "glm",
+                        "enabled": true,
+                        "baseURL": "https://open.bigmodel.cn/api/paas/v4",
+                        "keyFile": glm_key,
+                        "models": [{"id": "cogvideox-3", "maxTokens": 128}, {"id": "glm-tts", "maxTokens": 128}]
+                    },
+                    "local-minimax": {
+                        "prefix": "minimax",
+                        "enabled": true,
+                        "baseURL": "https://api.minimax.cn/v1",
+                        "keyFile": mm_key,
+                        "models": [{"id": "speech-2.8-hd", "maxTokens": 128}, {"id": "image-01", "maxTokens": 128}]
+                    },
+                    "local-kimi": {
+                        "prefix": "kimi",
+                        "enabled": true,
+                        "baseURL": "https://api.kimi.com/coding/v1",
+                        "anthropicBaseURL": "https://api.kimi.com/coding",
+                        "keyFile": kimi_key,
+                        "models": [{"id": "k3.1-pro", "maxTokens": 128}]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let big_b64 = "C".repeat(2048);
+        let big_b64_for_glm = big_b64.clone();
+        let big_b64_for_mm_design = big_b64.clone();
+        let big_b64_for_mm_img = big_b64.clone();
+        let wav_bytes = b"RIFF\x00\x00\x00\x00WAVEfmt ".to_vec();
+        let wav_for_ds = wav_bytes.clone();
+        let bin_for_mm = vec![0x01u8, 0x02, 0xFE, 0xFF];
+        let bin_for_mm_route = bin_for_mm.clone();
+        let mm_sse = concat!(
+            "data: {\"data\":{\"audio\":\"494433\",\"status\":1},\"trace_id\":\"mm_trace_1\"}\n\n",
+            "data: {\"data\":{\"audio\":\"\",\"status\":2},\"extra_info\":{\"usage_characters\":19},\"base_resp\":{\"status_code\":0,\"status_msg\":\"success\"}}\n\n"
+        );
+
+        let upstream = Router::new()
+            .route(
+                "/ds-fim",
+                post(|h: HeaderMap, Json(v): Json<Value>| async move {
+                    assert_eq!(header(&h, "authorization"), Some("Bearer DS_FIXTURE"));
+                    assert_eq!(v["model"], "deepseek-flash");
+                    assert_eq!(v["max_tokens"], 128);
+                    Json(json!({
+                        "id": "cmpl_ds",
+                        "object": "text_completion",
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }))
+                }),
+            )
+            .route(
+                "/ds-ocr",
+                post(|req: Request| async move {
+                    let raw = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                    let text = String::from_utf8_lossy(&raw);
+                    let purpose_pos = text.find("name=\"purpose\"").unwrap();
+                    let file_pos = text.find("name=\"file\"").unwrap();
+                    assert!(purpose_pos < file_pos);
+                    Json(json!({"ocr": {"result": "ok"}, "usage": {"input_tokens": 7, "output_tokens": 3}}))
+                }),
+            )
+            .route(
+                "/ds-tts",
+                post(move || {
+                    let b = wav_for_ds.clone();
+                    async move {
+                        Response::builder()
+                            .header("content-type", "audio/wav")
+                            .body(Body::from(b))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/glm-video",
+                post(|Json(v): Json<Value>| async move {
+                    assert_eq!(v["model"], "cogvideox-3");
+                    Json(json!({"id": "vid_task_1", "task_status": "PROCESSING"}))
+                }),
+            )
+            .route(
+                "/glm-tts",
+                post(move |Json(v): Json<Value>| {
+                    let b64 = big_b64_for_glm.clone();
+                    async move {
+                        assert_eq!(v["model"], "glm-tts");
+                        let sse = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"return_sample_rate\":24000,\"content\":\"{b64}\"}}}}]}}\n\ndata: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/glm-parser-result",
+                get(|| async { Json(json!({"status": "done", "content": "parsed"})) }),
+            )
+            .route(
+                "/mm-t2a-sse",
+                post(move |Json(v): Json<Value>| async move {
+                    assert_eq!(v["model"], "speech-2.8-hd");
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(mm_sse))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/mm-voice-design",
+                post(move |Json(v): Json<Value>| {
+                    let b64 = big_b64_for_mm_design.clone();
+                    async move {
+                        assert!(v.get("model").is_none());
+                        Json(json!({"voice_id": "vd_1", "trial_audio": b64, "base_resp": {"status_code": 0}}))
+                    }
+                }),
+            )
+            .route(
+                "/mm-img-err",
+                post(move |Json(v): Json<Value>| {
+                    let b64 = big_b64_for_mm_img.clone();
+                    async move {
+                        assert_eq!(v["model"], "image-01");
+                        Json(json!({
+                            "data": {"image_base64": [b64]},
+                            "base_resp": {"status_code": 2061, "status_msg": "model unsupported"}
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mm-file-content",
+                get(move |req: Request| {
+                    let b = bin_for_mm_route.clone();
+                    async move {
+                        assert_eq!(req.uri().query(), Some("file_id=123"));
+                        Response::builder()
+                            .header("content-type", "application/octet-stream")
+                            .body(Body::from(b))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/kimi-patch",
+                axum::routing::patch(|h: HeaderMap, Json(v): Json<Value>| async move {
+                    assert_eq!(header(&h, "authorization"), Some("Bearer KIMI_FIXTURE"));
+                    assert_eq!(v["ttl"], 3600);
+                    Json(json!({"id": "cache_1", "ttl": 3600}))
+                }),
+            )
+            .route(
+                "/kimi-tok",
+                post(|Json(v): Json<Value>| async move {
+                    assert_eq!(v["model"], "k3.1-pro");
+                    Json(json!({"data": {"total_tokens": 42}}))
+                }),
+            )
+            .route(
+                "/kimi-count-tokens",
+                post(|h: HeaderMap, Json(v): Json<Value>| async move {
+                    assert_eq!(header(&h, "x-api-key"), Some("KIMI_FIXTURE"));
+                    assert_eq!(header(&h, "anthropic-version"), Some("2023-06-01"));
+                    assert_eq!(v["model"], "k3.1-pro");
+                    assert!(v.get("max_tokens").is_none());
+                    Json(json!({"input_tokens": 17}))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let store = Store::open(d.path()).unwrap();
+        let hub_key = std::fs::read_to_string(d.path().join("hub.key"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let make_app = |ovr: Option<String>| {
+            router(App {
+                telemetry: Some(store.clone()),
+                upstream_override: ovr,
+                dir: d.path().into(),
+                port: 4319,
+                permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            })
+        };
+
+        // 1. DeepSeek FIM + OCR multipart order preserved + TTS binary + search missing provider
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "deepseek/deepseek-flash", "prompt": "fn main() {", "max_tokens": 999})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/ds-fim")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+
+        let boundary = "----DsOcrBoundary";
+        let mut ocr_body = Vec::new();
+        ocr_body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\ntext_recognition\r\n").as_bytes());
+        ocr_body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"doc.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.4\r\n--{boundary}--\r\n").as_bytes());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/p/deepseek/v1/tools/ocr")
+            .header("host", "127.0.0.1:4319")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(ocr_body))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/ds-ocr")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/p/deepseek/v1/tools/tts")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(json!({"text": "hello"}).to_string()))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/ds-tts")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-type"], "audio/wav");
+        assert_eq!(
+            &to_bytes(res.into_body(), 65536).await.unwrap()[..],
+            &wav_bytes[..]
+        );
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/tools/search")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(json!({"query": "loom"}).to_string()))
+            .unwrap();
+        let res = make_app(None).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), 400);
+
+        // 2. GLM videos/generations (image_url redaction) + parser/result + GLM TTS SSE delta redaction
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/videos/generations")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({
+                    "model": "glm/cogvideox-3",
+                    "prompt": "animate",
+                    "image_url": ["https://cdn.example.com/a.png", big_b64]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/glm-video")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let vid_req_id = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+        let vid_saved = store.request(&vid_req_id).unwrap();
+        assert_eq!(
+            vid_saved["request"]["image_url"][0],
+            "https://cdn.example.com/a.png"
+        );
+        assert_eq!(
+            vid_saved["request"]["image_url"][1],
+            "[OMITTED_BASE64 len=2048]"
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/p/glm/v1/files/parser/result/task1/text")
+            .header("host", "127.0.0.1:4319")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/glm-parser-result")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/p/glm/v1/audio/speech")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "glm-tts", "input": "hi", "stream": true}).to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/glm-tts")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let glm_tts_id = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+        let glm_tts_saved = store.request(&glm_tts_id).unwrap();
+        assert_eq!(glm_tts_saved["status"], "success");
+        assert!(glm_tts_saved["ttft_ms"].is_number());
+        assert_eq!(
+            glm_tts_saved["response"][0]["choices"][0]["delta"]["content"],
+            "[OMITTED_BASE64 len=2048]"
+        );
+
+        // 3. MiniMax: SSE status==2, optional-model voice_design + trial_audio redaction, base_resp!=0 HTTP 200 failure + image_base64 redaction, binary retrieve_content
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/t2a_v2")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "minimax/speech-2.8-hd", "text": "hi", "stream": true}).to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/mm-t2a-sse")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let mm_sse_id = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = to_bytes(res.into_body(), 65536).await.unwrap();
+        assert_eq!(&body[..], mm_sse.as_bytes());
+        let mm_sse_saved = store.request(&mm_sse_id).unwrap();
+        assert_eq!(mm_sse_saved["status"], "success");
+        assert!(mm_sse_saved["ttft_ms"].is_number());
+        assert!(mm_sse_saved["usage"]["input"].is_null());
+        assert!(mm_sse_saved["usage"]["output"].is_null());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/p/minimax/v1/voice_design")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"prompt": "warm voice", "preview_text": "hi"}).to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/mm-voice-design")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let vd_id = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+        let vd_saved = store.request(&vd_id).unwrap();
+        assert_eq!(
+            vd_saved["response"][0]["trial_audio"],
+            "[OMITTED_BASE64 len=2048]"
+        );
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/image_generation")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "minimax/image-01", "prompt": "cat"}).to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/mm-img-err")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let img_err_id = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let img_body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(img_body["base_resp"]["status_code"], 2061);
+        assert_eq!(img_body["data"]["image_base64"][0], big_b64);
+        let img_saved = store.request(&img_err_id).unwrap();
+        assert_eq!(img_saved["status"], "failed");
+        assert_eq!(
+            img_saved["response"][0]["data"]["image_base64"][0],
+            "[OMITTED_BASE64 len=2048]"
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/p/minimax/v1/files/retrieve_content?file_id=123")
+            .header("host", "127.0.0.1:4319")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/mm-file-content")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            &to_bytes(res.into_body(), 65536).await.unwrap()[..],
+            &bin_for_mm[..]
+        );
+
+        // 4. Kimi: PATCH caching/{id}, tokenizer estimate not billed, messages/count_tokens without max_tokens, and negative checks
+        let req = Request::builder()
+            .method("PATCH")
+            .uri("/p/kimi/v1/caching/cache_1")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(json!({"ttl": 3600}).to_string()))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/kimi-patch")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/tokenizers/estimate-token-count")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "kimi/k3.1-pro", "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/kimi-tok")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let tok_id = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+        let tok_saved = store.request(&tok_id).unwrap();
+        assert!(tok_saved["usage"]["input"].is_null());
+        assert!(tok_saved["usage"]["output"].is_null());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages/count_tokens")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("x-api-key", &hub_key)
+            .header("anthropic-version", "2023-06-01")
+            .body(Body::from(
+                json!({"model": "kimi/k3.1-pro", "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/kimi-count-tokens")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let ct_id = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let ct_body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(ct_body["input_tokens"], 17);
+        let ct_saved = store.request(&ct_id).unwrap();
+        assert_eq!(ct_saved["protocol"], "anthropic");
+        assert!(ct_saved["usage"]["input"].is_null());
+
+        // Negative origin, auth, traversal, and disallowed nested caching tags
+        let evil = Request::builder()
+            .method("POST")
+            .uri("/v1/t2a_v2")
+            .header("host", "127.0.0.1:4319")
+            .header("origin", "https://evil.example")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(make_app(None).oneshot(evil).await.unwrap().status(), 403);
+
+        let unauth = Request::builder()
+            .method("POST")
+            .uri("/v1/t2a_v2")
+            .header("host", "127.0.0.1:4319")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(make_app(None).oneshot(unauth).await.unwrap().status(), 401);
+
+        let traversal = Request::builder()
+            .method("GET")
+            .uri("/p/kimi/v1/caching/refs/tags/..%2fsecret")
+            .header("host", "127.0.0.1:4319")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            make_app(None).oneshot(traversal).await.unwrap().status(),
+            400
+        );
+
+        let nested = Request::builder()
+            .method("GET")
+            .uri("/p/kimi/v1/caching/refs/tags/a/b")
+            .header("host", "127.0.0.1:4319")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(make_app(None).oneshot(nested).await.unwrap().status(), 404);
 
         server.abort();
     }

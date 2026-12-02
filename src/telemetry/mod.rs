@@ -121,49 +121,75 @@ impl Redactor {
         match v {
             Value::String(s) => json!(self.text(s)),
             Value::Array(a) => Value::Array(a.iter().map(|v| self.value(v)).collect()),
-            Value::Object(m) => Value::Object(
-                m.iter()
-                    .map(|(k, v)| {
-                        let sensitive = [
-                            "authorization",
-                            "x-api-key",
-                            "cookie",
-                            "set-cookie",
-                            "api_key",
-                            "apikey",
-                            "apiKey",
-                            "access_token",
-                            "refresh_token",
-                            "password",
-                            "secret",
-                            "signature",
-                            "user_id",
-                            "token",
-                            "client_secret",
-                            "credential",
-                        ]
-                        .iter()
-                        .any(|n| k.eq_ignore_ascii_case(n));
-                        let large_b64 = ["b64_json", "audio", "data"]
+            Value::Object(m) => {
+                let is_glm_tts_delta = m.contains_key("return_sample_rate");
+                Value::Object(
+                    m.iter()
+                        .map(|(k, v)| {
+                            let sensitive = [
+                                "authorization",
+                                "x-api-key",
+                                "cookie",
+                                "set-cookie",
+                                "api_key",
+                                "apikey",
+                                "apiKey",
+                                "access_token",
+                                "refresh_token",
+                                "password",
+                                "secret",
+                                "signature",
+                                "user_id",
+                                "token",
+                                "client_secret",
+                                "credential",
+                            ]
+                            .iter()
+                            .any(|n| k.eq_ignore_ascii_case(n));
+                            let omit_key = [
+                                "b64_json",
+                                "audio",
+                                "data",
+                                "image_base64",
+                                "trial_audio",
+                                "demo_audio",
+                                "file_base64",
+                                "file",
+                                "image_url",
+                            ]
                             .iter()
                             .any(|n| k.eq_ignore_ascii_case(n))
-                            && v.as_str().is_some_and(|s| s.len() > 1024);
-                        (
-                            k.clone(),
-                            if sensitive {
+                                || (is_glm_tts_delta && k.eq_ignore_ascii_case("content"));
+                            let redacted_val = if sensitive {
                                 json!("[REDACTED]")
-                            } else if large_b64 {
-                                json!(format!(
-                                    "[OMITTED_BASE64 len={}]",
-                                    v.as_str().map_or(0, str::len)
-                                ))
+                            } else if omit_key
+                                && let Some(s) = v.as_str()
+                                && s.len() > 1024
+                            {
+                                json!(format!("[OMITTED_BASE64 len={}]", s.len()))
+                            } else if omit_key && let Some(items) = v.as_array() {
+                                Value::Array(
+                                    items
+                                        .iter()
+                                        .map(|item| {
+                                            if let Some(s) = item.as_str()
+                                                && s.len() > 1024
+                                            {
+                                                json!(format!("[OMITTED_BASE64 len={}]", s.len()))
+                                            } else {
+                                                self.value(item)
+                                            }
+                                        })
+                                        .collect(),
+                                )
                             } else {
                                 self.value(v)
-                            },
-                        )
-                    })
-                    .collect(),
-            ),
+                            };
+                            (k.clone(), redacted_val)
+                        })
+                        .collect(),
+                )
+            }
             _ => v.clone(),
         }
     }
@@ -890,5 +916,42 @@ mod correlation_tests {
         assert!(serialized.contains("[REDACTED]"));
         assert!(serialized.contains("[OMITTED_BASE64 len=2048]"));
         assert!(!serialized.contains(&"A".repeat(128)));
+    }
+    #[test]
+    fn redacts_multimodal_payloads_arrays_and_glm_tts_deltas_while_keeping_urls() {
+        let t = tempfile::tempdir().unwrap();
+        config::init(t.path()).unwrap();
+        let r = Redactor::new(t.path());
+        let big = "B".repeat(2048);
+        let big_hex = "ab".repeat(1024);
+        let normal_url = "https://cdn.example.com/media/sample.png";
+        let v = json!({
+            "image_base64": [big, "short_ok"],
+            "trial_audio": big_hex,
+            "demo_audio": big_hex,
+            "file_base64": big,
+            "file": big,
+            "image_url": [normal_url, big],
+            "single_image_url": normal_url,
+            "choices": [
+                {"delta": {"return_sample_rate": 24000, "content": big}},
+                {"delta": {"content": big}}
+            ]
+        });
+        let redacted = r.value(&v);
+        assert_eq!(redacted["image_base64"][0], "[OMITTED_BASE64 len=2048]");
+        assert_eq!(redacted["image_base64"][1], "short_ok");
+        assert_eq!(redacted["trial_audio"], "[OMITTED_BASE64 len=2048]");
+        assert_eq!(redacted["demo_audio"], "[OMITTED_BASE64 len=2048]");
+        assert_eq!(redacted["file_base64"], "[OMITTED_BASE64 len=2048]");
+        assert_eq!(redacted["file"], "[OMITTED_BASE64 len=2048]");
+        assert_eq!(redacted["image_url"][0], normal_url);
+        assert_eq!(redacted["image_url"][1], "[OMITTED_BASE64 len=2048]");
+        assert_eq!(redacted["single_image_url"], normal_url);
+        assert_eq!(
+            redacted["choices"][0]["delta"]["content"],
+            "[OMITTED_BASE64 len=2048]"
+        );
+        assert_eq!(redacted["choices"][1]["delta"]["content"], big);
     }
 }
