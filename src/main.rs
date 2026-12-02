@@ -11,6 +11,7 @@ mod network;
 mod onboarding;
 mod realtime;
 mod telemetry;
+mod unified;
 mod update;
 use clap::{Parser, Subcommand};
 use config::Result;

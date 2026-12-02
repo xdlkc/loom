@@ -148,6 +148,8 @@ impl Redactor {
                             .any(|n| k.eq_ignore_ascii_case(n));
                             let omit_key = [
                                 "b64_json",
+                                "b64_audio",
+                                "b64_file",
                                 "audio",
                                 "data",
                                 "image_base64",
@@ -534,6 +536,9 @@ impl Flight {
         }
         self.collector.usage = usage;
         self.collector.ended = true;
+        if self.collector.raw_content_type.is_none() && self.collector.bytes == 0 {
+            self.collector.raw_content_type = Some("application/json".into());
+        }
         if self.capture {
             self.record.response = self.redactor.value(&response_meta);
         }
@@ -931,6 +936,8 @@ mod correlation_tests {
             "demo_audio": big_hex,
             "file_base64": big,
             "file": big,
+            "b64_audio": big,
+            "b64_file": big,
             "image_url": [normal_url, big],
             "single_image_url": normal_url,
             "choices": [
@@ -945,6 +952,8 @@ mod correlation_tests {
         assert_eq!(redacted["demo_audio"], "[OMITTED_BASE64 len=2048]");
         assert_eq!(redacted["file_base64"], "[OMITTED_BASE64 len=2048]");
         assert_eq!(redacted["file"], "[OMITTED_BASE64 len=2048]");
+        assert_eq!(redacted["b64_audio"], "[OMITTED_BASE64 len=2048]");
+        assert_eq!(redacted["b64_file"], "[OMITTED_BASE64 len=2048]");
         assert_eq!(redacted["image_url"][0], normal_url);
         assert_eq!(redacted["image_url"][1], "[OMITTED_BASE64 len=2048]");
         assert_eq!(redacted["single_image_url"], normal_url);

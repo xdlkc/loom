@@ -7,6 +7,14 @@ pub struct MultipartResult {
     pub summary: Value,
 }
 
+#[derive(Clone, Debug)]
+pub struct MultipartPart {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub data: Vec<u8>,
+}
+
 pub fn extract_boundary(content_type: &str) -> Option<String> {
     let mut parts = content_type.split(';');
     let mime = parts.next()?.trim().to_ascii_lowercase();
@@ -236,6 +244,49 @@ pub fn summarize(raw: &[u8], boundary: &str) -> Value {
     }
 }
 
+pub fn extract_parts(raw: &[u8], boundary: &str) -> Result<Vec<MultipartPart>> {
+    let dash_boundary = format!("--{boundary}").into_bytes();
+    let Some((_, mut cursor)) = find_next_boundary(raw, &dash_boundary, 0) else {
+        return Err("INVALID_MULTIPART".into());
+    };
+    let mut parts = Vec::new();
+    loop {
+        let after_boundary = cursor + dash_boundary.len();
+        if raw.get(after_boundary..after_boundary + 2) == Some(b"--") {
+            break;
+        }
+        let Some((_, part_start)) = line_end_after(raw, after_boundary) else {
+            return Err("INVALID_MULTIPART".into());
+        };
+        let Some((part_end, next_boundary)) = find_next_boundary(raw, &dash_boundary, part_start)
+        else {
+            return Err("INVALID_MULTIPART".into());
+        };
+        let part = &raw[part_start..part_end];
+        let Some((sep_idx, sep_len)) = find_header_sep(part) else {
+            return Err("INVALID_MULTIPART".into());
+        };
+        let headers = String::from_utf8_lossy(&part[..sep_idx]);
+        let name = parse_disposition_param(&headers, "name").unwrap_or_default();
+        let filename = parse_disposition_param(&headers, "filename");
+        let content_type = headers.lines().find_map(|line| {
+            let (hk, hv) = line.split_once(':')?;
+            hk.trim()
+                .eq_ignore_ascii_case("content-type")
+                .then(|| hv.trim().to_string())
+        });
+        let data = raw[part_start + sep_idx + sep_len..part_end].to_vec();
+        parts.push(MultipartPart {
+            name,
+            filename,
+            content_type,
+            data,
+        });
+        cursor = next_boundary;
+    }
+    Ok(parts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +367,12 @@ mod tests {
         assert_eq!(summary["fields"]["purpose"], "batch");
         assert_eq!(summary["files"][0]["filename"], "in.jsonl");
         assert_eq!(summary["files"][0]["bytes"], 7);
+
+        let parts = extract_parts(raw.as_bytes(), b).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].name, "purpose");
+        assert_eq!(parts[0].data, b"batch");
+        assert_eq!(parts[1].filename.as_deref(), Some("in.jsonl"));
+        assert_eq!(parts[1].data, br#"{"a":1}"#);
     }
 }

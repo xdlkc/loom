@@ -130,6 +130,30 @@ Loom 在编译期嵌入 [catalog/zenmux.json](catalog/zenmux.json)、[catalog/gl
   - **计费与端点隔离**：**Kimi Code 订阅**（`https://api.kimi.com/coding/v1`、`https://api.kimi.ai/coding/v1`；Anthropic 地址 `https://api.kimi.com/coding`）与 **Moonshot 开放平台**（`https://api.moonshot.cn/v1`、`https://api.moonshot.ai/v1`）使用不同 Key 且互不改写、互不回退。
   - **Moonshot 开放平台非对话端点**（需在 `/v1/*` 显式指定供应商或使用 `/p/<prefix>/v1/*`）：`/v1/files*`（`files`、`files/{id}`、`files/{id}/content`）、`/v1/batches*`、`POST /v1/tokenizers/estimate-token-count`（按模型路由）、Anthropic `POST /v1/messages/count_tokens`（转发时不注入 `max_tokens`），以及历史上下文缓存 `/v1/caching*`（`POST /v1/caching` 按模型路由；`GET /v1/caching`、`GET`/`PATCH`/`DELETE /v1/caching/{id}`、`GET`/`POST`/`DELETE /v1/caching/refs/tags` 与 `/v1/caching/refs/tags/{tag}`）。（按非目标约定刻意不包含 `/users/me/balance` 与 `/coding/v1/usages` 等额度接口。）
 
+### Loom 统一能力协议（`/u/v1/*`）
+
+如果希望跨供应商使用同一套请求与响应契约，而不是直接调用各家原生端点，可使用 `http://127.0.0.1:4319/u/v1`（与上方保持字节级原样透传的 `/v1/*` 及 `/p/<prefix>/v1/*` 严格分离）：
+
+- **鉴权与路由**：沿用相同的回环地址校验与 `Authorization: Bearer <hub-key>` 鉴权。可通过 `model` 中的 `<prefix>/<model>`、请求体 `"provider": "<prefix>"` 或请求头 `x-loom-provider: <prefix>` 指定供应商（前缀冲突返回 `400 PROVIDER_MISMATCH`）。
+- **严格隔离**：Loom 严格依据 `providers.json` 中配置的 `baseURL` 识别厂商、只做协议形状翻译，绝不跨供应商或跨计费通道自动重试与回退；目标供应商不支持的能力返回 `501 CAPABILITY_NOT_SUPPORTED`。
+
+| 端点 | 请求体 | 统一响应 / 说明 | 支持的供应商 |
+|---|---|---|---|
+| `GET /u/v1/capabilities` | 无请求体 | 返回 `{ protocol: "loom-unified/v1", providers: [{ prefix, name, vendor, mode, capabilities }] }`；Coding Plan 通道标记 `mode: "coding_plan"` 且 `capabilities: []` | 全部已启用供应商 |
+| `POST /u/v1/speech` | JSON `{ model?, provider?, input, voice?, format?, speed?, output?: "binary" \| "base64" \| "url", extra? }` | `binary` 返回解码后的原始音频流及 `x-loom-{provider,model,audio-format}` 头；`base64` 返回 `{ b64_audio, content_type, format, usage }`；`url` 返回 `{ url, format, usage }`（`output: "url"` 仅 MiniMax 支持） | OpenAI、GLM（通用 PaaS v4）、MiniMax（`t2a_v2` hex 自动解码）、DeepSeek（`/tools/tts`） |
+| `POST /u/v1/transcriptions` | Multipart `file`，可选 `model`/`provider`/`language`/`prompt` | `{ provider, model, text, duration_ms, request_id, usage }` | OpenAI、GLM（通用 PaaS v4）、DeepSeek（`/tools/asr`，不转发 `model`） |
+| `POST /u/v1/images` | JSON `{ model, prompt, n?, size?, response_format?: "url" \| "b64_json", extra? }` | `{ provider, model, images: [{ url, b64_json, revised_prompt? }], usage? }` | OpenAI、GLM（通用 PaaS v4）、MiniMax（`image_generation`） |
+| `POST /u/v1/embeddings` | JSON `{ model, input, dimensions?, input_type?: "query" \| "document", extra? }` | `{ provider, model, embeddings: [{ index, vector }], usage }` | OpenAI、GLM（通用 PaaS v4）、MiniMax（自动互转 `embo-01` `texts`/`vectors`） |
+| `POST /u/v1/videos` | JSON `{ model, prompt, image_url?, duration?, resolution?, extra? }` | 异步提交并返回自路由句柄 `{ task_id: "lt1_<prefix>_<kind>_<upstream_id>", provider, model, status, upstream_id }` | GLM（`videos/generations`）、MiniMax（`video_generation`） |
+| `GET /u/v1/tasks/{task_id}` | 句柄格式 `lt1_<prefix>_<kind>_<upstream_id>` | 归一化状态 `{ task_id, provider, upstream_id, status: "queued" \| "running" \| "succeeded" \| "failed", output, usage }` | GLM（`glm-async`）、MiniMax（`mm-video`、`mm-tts`） |
+| `POST /u/v1/music` | JSON `{ model, prompt?, lyrics?, format?, output?: "binary" \| "base64" \| "url", extra? }` | 支持与 `/u/v1/speech` 相同的 `binary` / `base64` / `url` 输出模式 | MiniMax（`music_generation`） |
+| `POST /u/v1/search` | JSON `{ provider?, query, count?, extra? }` | `{ provider, results: [{ title, url, snippet, content?, score?, published_at? }] }` | DeepSeek（`/tools/search`）、GLM（`web_search`） |
+| `POST /u/v1/fetch` | JSON `{ provider?, url, format?: "markdown" \| "text", extra? }` | `{ provider, url, title, content }` | DeepSeek（`/tools/fetch`）、GLM（`reader`） |
+| `POST /u/v1/ocr` | JSON `{ provider?, model?, url?, b64_file?, filename?, mode?: "text" \| "layout", extra? }` 或 Multipart `file` | `{ provider, model?, text, pages?, words_result?, usage? }`；DeepSeek 自动保证 `purpose` 字段位于 `file` 之前 | DeepSeek（`/tools/ocr`）、GLM（`layout_parsing`，或无 `model` 的 multipart `files/ocr`） |
+| `POST /u/v1/tokens` | JSON `{ model, messages, tools?, extra? }` | `{ provider, model, total_tokens, input_tokens?, usage? }`（估算结果绝不计入 SQLite 计费 Token 列） | OpenAI（`responses/input_tokens`）、GLM（`tokenizer`）、Moonshot（`tokenizers/estimate-token-count`）、DeepSeek 与 MiniMax（`messages/count_tokens`） |
+
+- **厂商扩展透传与统一错误码**：可选 `extra` 对象会合入上游 JSON 请求体且不会覆盖 `model`（MiniMax 下会嵌套合入 `voice_setting`/`audio_setting`）。错误统一返回 `{"error":{"type":"loom_unified_error","code":...,"message":...}}`；MiniMax 在 HTTP `200` 中返回的 `base_resp.status_code != 0` 会被映射为非 2xx 统一错误（`UPSTREAM_MINIMAX_<code>`）。
+
 ### 协议与诊断行为
 
 - **原样流式透传**：SSE 增量分片、二进制音频（`audio/*`）、multipart 文件、WebSocket 数据帧、思考字段、工具调用、图片、缓存参数与厂商字段均原样透传；`max_tokens` / `max_completion_tokens`（或 `/v1/responses` 的 `max_output_tokens`）在已配置模型目录时受 `maxTokens` 上限约束（`POST /v1/messages/count_tokens` 转发时不注入 `max_tokens`）。直连 OpenAI（`api.openai.com`）或配置了 `maxTokensField: "max_completion_tokens"` 的模型会在 `/v1/chat/completions` 转发 `max_completion_tokens` 并剥离 `max_tokens`。网关限制 JSON 请求体最大 `20 MiB`（`30s` 读取超时）、multipart / 资源上传最大 `25 MiB`（`60s` 读取超时）、响应体最大 `64 MiB`、并发推理信号量上限 `8`（超出返回 `429 LOCAL_CONCURRENCY_LIMIT`）。
@@ -158,7 +182,7 @@ loom console --host 127.0.0.1            # 若浏览器不支持 *.localhost 可
 - **会话轨迹（Sessions）**：三栏式会话工作台，后台每 15 秒只读增量导入 `~/.pi/agent/sessions`、`~/.claude/projects` 与 `~/.local/share/opencode/opencode.db`（同时兼容 OpenCode V2 `session_v2`/`session_message` 与 V1 `message`/`part` 表结构）。支持对话回放、时间轴瀑布视图与右侧常驻步骤检查器。基于 [integrations/pi.ts](integrations/pi.ts) 与 [integrations/opencode2.ts](integrations/opencode2.ts) 注入的 `x-loom-harness` / `x-loom-session-id` 请求头或 Claude Code 原生 metadata / `response_id` 精确关联，绝不按提示词相似度猜测归属，也不把历史导入重算进网关计量。
 - **采集设置（Settings）**：独立开关请求/响应正文采集与原生会话导入，配置保留期限（`1–3650` 天，默认 `30` 天）。
 
-观测数据落盘在 `<data-dir>/observability/traces.sqlite3`（`0700` 目录下的 `0600` 文件），入库前脱敏已知密钥与常见 token 模式，并省略超过 `1024` 字符的内联载荷（`b64_json`、`audio`、`data`、`image_base64`、`trial_audio`、`demo_audio`、`file_base64`、`file`、`image_url` 及 GLM TTS 增量分片中的 `content`），单条响应采集上限为 `16 MiB`（超出后标记截断但不影响原始推理透传）。完整规范见 [docs/observability.md](docs/observability.md)；独立前端会话工作台原型见 [prototypes/session-workspace/README.md](prototypes/session-workspace/README.md)。
+观测数据落盘在 `<data-dir>/observability/traces.sqlite3`（`0700` 目录下的 `0600` 文件），入库前脱敏已知密钥与常见 token 模式，并省略超过 `1024` 字符的内联载荷（`b64_json`、`b64_audio`、`b64_file`、`audio`、`data`、`image_base64`、`trial_audio`、`demo_audio`、`file_base64`、`file`、`image_url` 及 GLM TTS 增量分片中的 `content`），单条响应采集上限为 `16 MiB`（超出后标记截断但不影响原始推理透传）。完整规范见 [docs/observability.md](docs/observability.md)；独立前端会话工作台原型见 [prototypes/session-workspace/README.md](prototypes/session-workspace/README.md)。
 
 ---
 

@@ -100,13 +100,18 @@ fn upstream_error(native: bool, status: u16, body: &Value) -> Response {
     }
     err(native, status, &code)
 }
-fn recorded_error(trace: &mut Option<Flight>, native: bool, status: u16, code: &str) -> Response {
+pub(crate) fn recorded_error(
+    trace: &mut Option<Flight>,
+    native: bool,
+    status: u16,
+    code: &str,
+) -> Response {
     if let Some(t) = trace {
         t.fail(status, code);
     }
     err(native, status, code)
 }
-fn transport_error(
+pub(crate) fn transport_error(
     trace: &mut Option<Flight>,
     native: bool,
     status: u16,
@@ -127,6 +132,26 @@ fn transport_error(
         &format!("UPSTREAM_UNAVAILABLE [{category}]: {hint}"),
     )
 }
+pub(crate) fn build_http_client(
+    registry: &Value,
+) -> std::result::Result<(reqwest::Client, bool), (&'static str, Option<reqwest::Error>)> {
+    let mut builder = crate::network::client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600));
+    let proxy_configured = registry["proxy"].as_str().is_some_and(|v| !v.is_empty());
+    if let Some(proxy) = registry["proxy"].as_str().filter(|v| !v.is_empty()) {
+        builder = match reqwest::Proxy::all(proxy) {
+            Ok(p) => builder.proxy(p),
+            Err(_) => return Err(("PROXY_INVALID", None)),
+        };
+    }
+    match builder.build() {
+        Ok(c) => Ok((c, proxy_configured)),
+        Err(e) => Err(("UPSTREAM_UNAVAILABLE", Some(e))),
+    }
+}
 pub fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
     h.get(k).and_then(|v| v.to_str().ok())
 }
@@ -144,7 +169,7 @@ pub fn check_loopback_headers(h: &HeaderMap, port: u16) -> bool {
 fn equal(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
-fn auth(h: &HeaderMap, key: &str, native: bool) -> bool {
+pub(crate) fn auth(h: &HeaderMap, key: &str, native: bool) -> bool {
     let raw = header(h, "authorization");
     let bearer = raw.and_then(|s| s.strip_prefix("Bearer "));
     let api = if native { header(h, "x-api-key") } else { None };
@@ -217,6 +242,7 @@ pub fn router(app: App) -> Router {
             "/p/{prefix}/ws/v1/t2a_v2",
             get(crate::realtime::handle_provider_minimax_tts_ws),
         )
+        .route("/u/v1/{*path}", axum::routing::any(crate::unified::handle))
         .fallback(axum::routing::any(handle))
         .with_state(app)
 }
@@ -252,7 +278,7 @@ fn is_two_segments(s: &str) -> bool {
     )
 }
 
-fn valid_prefix_str(s: &str) -> bool {
+pub(crate) fn valid_prefix_str(s: &str) -> bool {
     !s.is_empty()
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes()
@@ -492,7 +518,11 @@ fn classify_endpoint(
     }
 }
 
-fn build_upstream_url(base_url: &str, subpath: &str, query: Option<&str>) -> Result<String> {
+pub(crate) fn build_upstream_url(
+    base_url: &str,
+    subpath: &str,
+    query: Option<&str>,
+) -> Result<String> {
     let base = reqwest::Url::parse(base_url)?;
     if !base.username().is_empty() || base.password().is_some() {
         return Err("INVALID_PATH".into());
@@ -563,7 +593,7 @@ fn set_json_pointer(body: &mut Value, ptr: &str, val: Value) {
     }
 }
 
-fn resolve_explicit_provider(
+pub(crate) fn resolve_explicit_provider(
     registry: &Value,
     prefix: &str,
 ) -> std::result::Result<(String, Value), &'static str> {
@@ -577,7 +607,7 @@ fn resolve_explicit_provider(
     }
 }
 
-fn resolve_model_route(
+pub(crate) fn resolve_model_route(
     registry: &Value,
     explicit_prefix: Option<&str>,
     raw_model: &str,
@@ -1199,21 +1229,18 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         Ok(v) => v,
         Err(_) => return recorded_error(&mut trace, native, 503, "PROVIDER_KEY_UNAVAILABLE"),
     };
-    let mut builder = crate::network::client_builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600));
-    let proxy_configured = registry["proxy"].as_str().is_some_and(|v| !v.is_empty());
-    if let Some(proxy) = registry["proxy"].as_str().filter(|v| !v.is_empty()) {
-        builder = match reqwest::Proxy::all(proxy) {
-            Ok(p) => builder.proxy(p),
-            Err(_) => return recorded_error(&mut trace, native, 503, "PROXY_INVALID"),
-        };
-    }
-    let client = match builder.build() {
+    let (client, proxy_configured) = match build_http_client(&registry) {
         Ok(v) => v,
-        Err(e) => return transport_error(&mut trace, native, 503, &e, proxy_configured),
+        Err((code, None)) => return recorded_error(&mut trace, native, 503, code),
+        Err((_, Some(e))) => {
+            return transport_error(
+                &mut trace,
+                native,
+                503,
+                &e,
+                registry["proxy"].as_str().is_some_and(|v| !v.is_empty()),
+            );
+        }
     };
 
     let messages = matches!(endpoint, EndpointKind::Messages { .. });
