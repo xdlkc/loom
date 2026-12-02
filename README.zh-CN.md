@@ -99,20 +99,40 @@ Loom 在编译期嵌入 [catalog/zenmux.json](catalog/zenmux.json)、[catalog/gl
 ## OpenAI 与 Anthropic 网关 API
 
 - **统一 OpenAI Base URL**：`http://127.0.0.1:4319/v1`
-  - **按模型自动路由的 JSON / SSE 端点**（通过 `<prefix>/<model>` 或搭配 `x-loom-provider: <prefix>` 请求头路由）：`POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/responses/input_tokens`、`POST /v1/responses/compact`、`POST /v1/completions`、`POST /v1/embeddings`、`POST /v1/images/generations`、`POST /v1/audio/speech`、`POST /v1/moderations`、`POST /v1/realtime/sessions`、`POST /v1/realtime/client_secrets`、`POST /v1/realtime/transcription_sessions`
+  - **按模型自动路由的 JSON / SSE 端点**（通过 `<prefix>/<model>` 或搭配 `x-loom-provider: <prefix>` 请求头路由）：`POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/responses/input_tokens`、`POST /v1/responses/compact`、`POST /v1/completions`、`POST /v1/beta/completions`、`POST /v1/embeddings`、`POST /v1/images/generations`、`POST /v1/audio/speech`、`POST /v1/moderations`、`POST /v1/realtime/sessions`、`POST /v1/realtime/client_secrets`、`POST /v1/realtime/transcription_sessions`
   - **Multipart 表单上传端点**（仅重写 `model` 字段前缀，二进制文件字节原样透传）：`POST /v1/audio/transcriptions`、`POST /v1/audio/translations`、`POST /v1/images/edits`、`POST /v1/images/variations`
   - **Realtime 实时 WebSocket**：`GET ws://127.0.0.1:4319/v1/realtime?model=<prefix>/<model>`（支持 `Authorization: Bearer <hub-key>` 或 `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`）
   - **有状态资源与生命周期端点**（在 `/v1/*` 下需显式携带 `x-loom-provider: <prefix>` 请求头，或直接使用下方分供应商通道）：`/v1/files*`、`/v1/batches*`、`/v1/vector_stores*`、`/v1/fine_tuning/*`、`/v1/uploads*`、`/v1/containers*`、`/v1/responses/{id}*`、`POST /v1/realtime/calls`、`GET /v1/models/{id}`
-- **分供应商专用 Base URL**：`http://127.0.0.1:4319/p/<prefix>/v1`（例如 `http://127.0.0.1:4319/p/openai/v1`）——支持上述全部端点（含 `GET /models` 以及 `files`、`batches`、`vector_stores`、`fine_tuning`、`uploads`、`containers`、`responses/{id}` 与 WebSocket `realtime`），可直接配合官方 SDK 与原始模型名使用，同时严格隔离各通道计费。
-- **Anthropic Base URL**：`http://127.0.0.1:4319`（`POST /v1/messages`）
+- **分供应商专用 Base URL**：`http://127.0.0.1:4319/p/<prefix>/v1`（例如 `http://127.0.0.1:4319/p/openai/v1`）——支持上述全部端点（含 `GET /models` 以及 `files`、`batches`、`vector_stores`、`fine_tuning`、`uploads`、`containers`、`responses/{id}`、`caching/{id}` 等有状态资源的 `GET/POST/PATCH/DELETE` 操作、厂商专用工具/查询端点与 WebSocket `realtime`），可直接配合官方 SDK 与原始模型名使用，同时严格隔离各通道计费。
+- **Anthropic Base URL**：`http://127.0.0.1:4319`（`POST /v1/messages`、`POST /v1/messages/count_tokens`）
 - **模型目录**：`GET /v1/models`（携带 `anthropic-version` 或 `x-api-key` 等 Anthropic 请求头时返回原生列表格式，否则返回 OpenAI 列表格式；`GET /p/<prefix>/v1/models` 直接代理上游供应商的 `/models` 列表）
 - **健康检查**：`GET /health`（免 Key 本机探针，返回 `{"ok":true,"service":"local-model-hub","runtime":"rust"}`）
-- **请求鉴权**：使用本机入口 Key（`hub.key`）传入 `Authorization: Bearer <hub-key>`；`/v1/messages` 同时支持 `x-api-key`，`/v1/realtime` 同时支持 `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`，若同时存在且冲突则拒绝（`401`）。
+- **请求鉴权**：使用本机入口 Key（`hub.key`）传入 `Authorization: Bearer <hub-key>`；`/v1/messages`（及 `/v1/messages/count_tokens`）同时支持 `x-api-key`，WebSocket 路由（`/v1/realtime`、`/ws/v1/t2a_v2`）同时支持 `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`，若同时存在且冲突则拒绝（`401`）。
 - **模型路由**：使用中央模型 ID（如 `zenmux/anthropic/claude-sonnet-5.5`）；客户端通过 `hub` provider 前缀引用，或使用 `/p/<prefix>/v1` 直接传入上游模型 ID。
+
+### 供应商专用非对话 API
+
+- **DeepSeek（`https://api.deepseek.com`）**：
+  - **FIM 补全**：`POST /v1/completions` 与 `POST /v1/beta/completions`（或 `/p/<prefix>/v1/...`）会自动重写为 `api.deepseek.com` 上游 `/beta/completions`，并按配置应用 `maxTokens` 上限约束。
+  - **Responses 与文件**：`POST /v1/responses`（上游无状态，DeepSeek 不提供 `responses/{id}` 生命周期端点）与 `/v1/files*`（通过 `x-loom-provider: <prefix>` 或 `/p/<prefix>/v1/files*` 上传/列表/查询/删除，并原样保留 multipart 字段顺序如 `purpose` 在 `file` 之前；DeepSeek 不支持 `GET /files/{id}/content`）。
+  - **DeepSeek 工具接口**：`POST /p/<prefix>/v1/tools/{ocr,tts,asr,search,fetch}`（或搭配 `x-loom-provider: <prefix>` 访问 `/v1/tools/*`）无论 `baseURL` 是否包含 `/v1`，均代理至上游 `<origin>/v1/tools/{ocr,tts,asr,search,fetch}`。（按架构边界刻意不包含 `/user/balance` 等余额查询端点。）
+- **GLM（智谱 BigModel 与 Z.AI）**：
+  - **计费通道隔离**：**Coding Plan**（`https://open.bigmodel.cn/api/coding/paas/v4` 与 `https://api.z.ai/api/coding/paas/v4`）仅服务编程对话/Messages/Responses 请求；**通用 PaaS v4**（`https://open.bigmodel.cn/api/paas/v4` 与 `https://api.z.ai/api/paas/v4`）提供全量非对话 API。不同计费 Key 必须在 `providers.json` 中配置为独立的供应商条目——Loom 绝不会把 `coding/paas/v4` 改写为 `paas/v4` 或跨通道混用。
+  - **通用 PaaS v4 非对话端点**（`/v1/*` 或 `/p/<prefix>/v1/*`）：
+    - **按模型路由的 JSON 与 Multipart 端点**：`POST /v1/embeddings`、`POST /v1/images/generations`、`POST /v1/images/generations-async`、`POST /v1/videos/generations`、`POST /v1/audio/speech`（二进制或 SSE）、`POST /v1/audio/transcriptions`（multipart）、`POST /v1/voice/clone`、`POST /v1/moderations`、`POST /v1/rerank`、`POST /v1/tokenizer`、`POST /v1/layout_parsing`。
+    - **资源与异步查询端点**（需 `x-loom-provider: <prefix>` 或 `/p/<prefix>/v1/*`）：`GET /v1/async-result/{id}`、`GET /v1/videos/generations/{id}`、`GET /v1/voice/list`、`POST /v1/voice/delete`、`/v1/files*`、`POST /v1/files/parser/create`、`POST /v1/files/parser/sync`、`GET /v1/files/parser/result/{taskId}/{format_type}`、`POST /v1/files/ocr`、`/v1/batches*`、`POST /v1/web_search`、`POST /v1/reader`，以及 Realtime WebSocket `/v1/realtime`（`/p/<prefix>/v1/realtime`）。
+- **MiniMax（`https://api.minimax.cn/v1`、`api.minimaxi.com/v1`、`api.minimax.io/v1`）**：
+  - **计费隔离与查询参数透传**：Token / M Plan 订阅 Key 与按量付费（Pay-As-You-Go）API Key 必须分列为独立供应商条目（绝不跨通道路由）。HTTP 与 WebSocket 路由均会完整透传 `?GroupId=<id>` 等查询参数。
+  - **按模型路由的 JSON 端点**：`POST /v1/t2a_v2`、`POST /v1/t2a_async_v2`、`POST /v1/voice_clone`、`POST /v1/music_generation`、`POST /v1/image_generation`、`POST /v1/video_generation`、`POST /v1/embeddings`（`embo-01`），以及支持显式供应商免 `model` 的 `POST /v1/voice_design`、`POST /v1/lyrics_generation`、`POST /v1/video_template_generation`（携带 `x-loom-provider: <prefix>` 或通过 `/p/<prefix>/v1/*` 调用时可省略 `model`）。
+  - **WebSocket 语音合成（TTS）**：`GET ws://127.0.0.1:4319/ws/v1/t2a_v2`（需携带 `x-loom-provider: <prefix>`）与 `GET ws://127.0.0.1:4319/p/<prefix>/ws/v1/t2a_v2` 代理至上游 `wss://<host>/ws/v1/t2a_v2`，并在 `task_start` 帧中自动剥离 `model` 的 `<prefix>/` 前缀。
+  - **资源、文件与异步轮询端点**（需 `x-loom-provider: <prefix>` 或 `/p/<prefix>/v1/*`）：`POST /v1/get_voice`、`POST /v1/delete_voice`、`GET /v1/query/t2a_async_query_v2`、`GET /v1/query/video_generation`、`GET /v1/query/video_template_generation` 以及 `/v1/files/{upload,list,retrieve,retrieve_content,delete}`。
+- **Kimi / Moonshot**：
+  - **计费与端点隔离**：**Kimi Code 订阅**（`https://api.kimi.com/coding/v1`、`https://api.kimi.ai/coding/v1`；Anthropic 地址 `https://api.kimi.com/coding`）与 **Moonshot 开放平台**（`https://api.moonshot.cn/v1`、`https://api.moonshot.ai/v1`）使用不同 Key 且互不改写、互不回退。
+  - **Moonshot 开放平台非对话端点**（需在 `/v1/*` 显式指定供应商或使用 `/p/<prefix>/v1/*`）：`/v1/files*`（`files`、`files/{id}`、`files/{id}/content`）、`/v1/batches*`、`POST /v1/tokenizers/estimate-token-count`（按模型路由）、Anthropic `POST /v1/messages/count_tokens`（转发时不注入 `max_tokens`），以及历史上下文缓存 `/v1/caching*`（`POST /v1/caching` 按模型路由；`GET /v1/caching`、`GET`/`PATCH`/`DELETE /v1/caching/{id}`、`GET`/`POST`/`DELETE /v1/caching/refs/tags` 与 `/v1/caching/refs/tags/{tag}`）。（按非目标约定刻意不包含 `/users/me/balance` 与 `/coding/v1/usages` 等额度接口。）
 
 ### 协议与诊断行为
 
-- **原样流式透传**：SSE 增量分片、二进制音频（`audio/*`）、multipart 文件、WebSocket 数据帧、思考字段、工具调用、图片、缓存参数与厂商字段均原样透传；`max_tokens` / `max_completion_tokens`（或 `/v1/responses` 的 `max_output_tokens`）在已配置模型目录时受 `maxTokens` 上限约束。直连 OpenAI（`api.openai.com`）或配置了 `maxTokensField: "max_completion_tokens"` 的模型会在 `/v1/chat/completions` 转发 `max_completion_tokens` 并剥离 `max_tokens`。网关限制 JSON 请求体最大 `20 MiB`（`30s` 读取超时）、multipart / 资源上传最大 `25 MiB`（`60s` 读取超时）、响应体最大 `64 MiB`、并发推理信号量上限 `8`（超出返回 `429 LOCAL_CONCURRENCY_LIMIT`）。
+- **原样流式透传**：SSE 增量分片、二进制音频（`audio/*`）、multipart 文件、WebSocket 数据帧、思考字段、工具调用、图片、缓存参数与厂商字段均原样透传；`max_tokens` / `max_completion_tokens`（或 `/v1/responses` 的 `max_output_tokens`）在已配置模型目录时受 `maxTokens` 上限约束（`POST /v1/messages/count_tokens` 转发时不注入 `max_tokens`）。直连 OpenAI（`api.openai.com`）或配置了 `maxTokensField: "max_completion_tokens"` 的模型会在 `/v1/chat/completions` 转发 `max_completion_tokens` 并剥离 `max_tokens`。网关限制 JSON 请求体最大 `20 MiB`（`30s` 读取超时）、multipart / 资源上传最大 `25 MiB`（`60s` 读取超时）、响应体最大 `64 MiB`、并发推理信号量上限 `8`（超出返回 `429 LOCAL_CONCURRENCY_LIMIT`）。
 - **原生 Anthropic 路由**：自动映射 ZenMux（`https://zenmux.ai/api/anthropic`）、GLM（`https://open.bigmodel.cn/api/anthropic`、`https://api.z.ai/api/anthropic`）、MiniMax（`https://api.minimax.cn/anthropic`、`.minimaxi.com`、`.minimax.io`）、DeepSeek（`https://api.deepseek.com/anthropic`）、Kimi Code（`https://api.kimi.com/coding`）与 LongCat（`https://api.longcat.chat/anthropic`，按上游要求使用 Bearer 认证），自定义供应商可配置 `anthropicBaseURL`。
 - **上游 402 与 429 insufficient_quota 账单分类**：保留 HTTP `402` 与 `UPSTREAM_402` 机器码，按白名单错误码输出固定中文说明（`subscription_quota_exhausted`、`insufficient_credit` 或 `payment_required`），并将携带 `insufficient_quota` 的 HTTP `429` 归类为 `UPSTREAM_429`（`insufficient_credit`），不回显上游任意错误文本。
 - **上游 TLS 校验**使用系统信任库和内置 Mozilla WebPKI 根证书，适用于推理请求及供应商连通性检测。系统信任库无法加载时，仍使用内置根证书校验证书与主机名。企业网络使用自有 CA 时，将根证书加入系统信任库后重启 Loom 服务。`loom doctor` 会显示命令行进程载入的系统根证书数量。Loom 进程设置 `SSL_CERT_FILE` 或 `SSL_CERT_DIR` 时，这些路径会替代默认的系统根证书来源。
@@ -133,12 +153,12 @@ loom console --host 127.0.0.1            # 若浏览器不支持 *.localhost 可
 - **新手向导（Onboarding）**：首次无可用模型时自动打开，提供 7 大预设厂商与自定义 HTTPS 厂商的分步引导、Key 申请外链、避坑说明与一键保存测通。
 - **模型厂商（Providers）**：集中启停供应商、无回显轮换 Key、开关公共目录补充、启用/停用或增删单个模型，并支持指定模型执行单 Token 连通性探测与白名单错误诊断。
 - **客户端接入与网络（Integrations）**：查看并一键同步 `pi`、`OpenCode V2`、`Claude Code`，复制通用 OpenAI/Anthropic 入口地址（绝不暴露 `hub.key` 明文），以及设置或关闭本机持久 HTTP/HTTPS 出站代理。
-- **概览（Overview）**：支持按时间窗口（`24h` / `7d` / `30d`）、供应商、模型与 harness 筛选；展示输入/输出 Token 曲线、缓存读写分解、Token 加权缓存命中率、平均首 Token 延迟（TTFT）、请求耗时 P50 / P95 与成功/异常数。缺失 usage 保持未知（`—`），reasoning 细分不二次叠加到输出中，不将厂商余额/订阅积分混入 Token 统计。
+- **概览（Overview）**：支持按时间窗口（`24h` / `7d` / `30d`）、供应商、模型与 harness 筛选；展示输入/输出 Token 曲线、缓存读写分解、Token 加权缓存命中率、平均首 Token 延迟（TTFT）、请求耗时 P50 / P95 与成功/异常数。缺失 usage 保持未知（`—`），reasoning 细分不二次叠加到输出中，字符数或 tokenizer 估算值（如 `extra_info.usage_characters`）不折算计入计费 Token 总量，不将厂商余额/订阅积分混入 Token 统计。
 - **请求（Requests）**：展示分阶段耗时（`authenticated`、`routed`、`dispatch`、响应头、首 Token、完成）、脱敏后的客户端请求、转发参数（已剥离凭据）、完整响应 / SSE 事件及关联会话跳转。
 - **会话轨迹（Sessions）**：三栏式会话工作台，后台每 15 秒只读增量导入 `~/.pi/agent/sessions`、`~/.claude/projects` 与 `~/.local/share/opencode/opencode.db`（同时兼容 OpenCode V2 `session_v2`/`session_message` 与 V1 `message`/`part` 表结构）。支持对话回放、时间轴瀑布视图与右侧常驻步骤检查器。基于 [integrations/pi.ts](integrations/pi.ts) 与 [integrations/opencode2.ts](integrations/opencode2.ts) 注入的 `x-loom-harness` / `x-loom-session-id` 请求头或 Claude Code 原生 metadata / `response_id` 精确关联，绝不按提示词相似度猜测归属，也不把历史导入重算进网关计量。
 - **采集设置（Settings）**：独立开关请求/响应正文采集与原生会话导入，配置保留期限（`1–3650` 天，默认 `30` 天）。
 
-观测数据落盘在 `<data-dir>/observability/traces.sqlite3`（`0700` 目录下的 `0600` 文件），入库前脱敏已知密钥与常见 token 模式，单条响应采集上限为 `16 MiB`（超出后标记截断但不影响原始推理透传）。完整规范见 [docs/observability.md](docs/observability.md)；独立前端会话工作台原型见 [prototypes/session-workspace/README.md](prototypes/session-workspace/README.md)。
+观测数据落盘在 `<data-dir>/observability/traces.sqlite3`（`0700` 目录下的 `0600` 文件），入库前脱敏已知密钥与常见 token 模式，并省略超过 `1024` 字符的内联载荷（`b64_json`、`audio`、`data`、`image_base64`、`trial_audio`、`demo_audio`、`file_base64`、`file`、`image_url` 及 GLM TTS 增量分片中的 `content`），单条响应采集上限为 `16 MiB`（超出后标记截断但不影响原始推理透传）。完整规范见 [docs/observability.md](docs/observability.md)；独立前端会话工作台原型见 [prototypes/session-workspace/README.md](prototypes/session-workspace/README.md)。
 
 ---
 
