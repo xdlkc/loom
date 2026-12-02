@@ -40,6 +40,10 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().use_preconfigured_tls(upstream_tls().config.clone())
 }
 
+pub fn upstream_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    std::sync::Arc::new(upstream_tls().config.clone())
+}
+
 // Error chains can contain URLs and credentials. Inspect in memory; return only
 // fixed categories and guidance, never a source's display text.
 pub fn failure(e: &reqwest::Error) -> (&'static str, &'static str) {

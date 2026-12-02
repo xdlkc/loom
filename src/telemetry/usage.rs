@@ -65,6 +65,7 @@ pub struct Collector {
     pub parse_errors: usize,
     pub bytes: usize,
     pub truncated: bool,
+    pub raw_content_type: Option<String>,
     native: bool,
     streaming: bool,
 }
@@ -77,8 +78,20 @@ impl Collector {
             ..Self::default()
         }
     }
+    pub fn raw(content_type: String) -> Self {
+        Self {
+            raw_content_type: Some(content_type),
+            ..Self::default()
+        }
+    }
     pub fn feed(&mut self, b: &[u8]) {
         self.bytes += b.len();
+        if self.raw_content_type.is_some() {
+            if !b.is_empty() {
+                self.first_token = true;
+            }
+            return;
+        }
         if self.bytes > CAP {
             self.truncated = true;
             return;
@@ -116,17 +129,21 @@ impl Collector {
         }
     }
     fn event(&mut self, v: Value) {
-        if v["type"] == "error" || v["error"].is_object() {
+        if v["type"] == "error" || v["type"] == "response.failed" || v["error"].is_object() {
             self.failed = true;
         }
         if let Some(id) = v
             .get("id")
             .or_else(|| v.pointer("/message/id"))
+            .or_else(|| v.pointer("/response/id"))
             .and_then(Value::as_str)
         {
             self.response_id = Some(id.into());
         }
-        let usage = v.get("usage").or_else(|| v.pointer("/message/usage"));
+        let usage = v
+            .get("usage")
+            .or_else(|| v.pointer("/message/usage"))
+            .or_else(|| v.pointer("/response/usage"));
         if let Some(fields) = usage.and_then(Value::as_object) {
             if !self.usage_json.is_object() {
                 self.usage_json = serde_json::json!({});
@@ -141,14 +158,51 @@ impl Collector {
             .pointer("/choices/0/finish_reason")
             .or_else(|| v.pointer("/delta/stop_reason"))
             .or_else(|| v.get("stop_reason"))
+            .or_else(|| v.pointer("/response/incomplete_details/reason"))
+            .or_else(|| {
+                (v["type"] == "response.completed" || v["type"] == "response.incomplete")
+                    .then(|| v.pointer("/response/status"))
+                    .flatten()
+            })
+            .or_else(|| {
+                (v["object"] == "response")
+                    .then(|| v.get("status"))
+                    .flatten()
+            })
             .and_then(Value::as_str)
         {
             self.finish_reason = Some(reason.into());
         }
-        if v["type"] == "message_stop" {
+        if v["type"] == "message_stop"
+            || v["type"] == "response.completed"
+            || v["type"] == "response.incomplete"
+            || matches!(
+                v["type"].as_str(),
+                Some(
+                    "transcript.text.done"
+                        | "image_generation.completed"
+                        | "image_edit.completed"
+                        | "speech.audio.done"
+                )
+            )
+        {
             self.ended = true;
         }
         let delta = v.pointer("/choices/0/delta").or_else(|| v.get("delta"));
+        let responses_delta = v["type"].as_str().is_some_and(|t| {
+            [
+                "response.output_text.delta",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_text.delta",
+                "response.function_call_arguments.delta",
+                "response.refusal.delta",
+                "transcript.text.delta",
+                "image_generation.partial_image",
+                "image_edit.partial_image",
+                "speech.audio.delta",
+            ]
+            .contains(&t)
+        });
         if delta.is_some_and(|d| {
             [
                 "content",
@@ -161,12 +215,17 @@ impl Collector {
             .any(|k| d[*k].as_str().is_some_and(|s| !s.is_empty()))
                 || d["tool_calls"].is_array()
         }) || v.pointer("/content_block/type") == Some(&Value::String("tool_use".into()))
+            || responses_delta
         {
             self.first_token = true;
         }
         self.events.push(v);
     }
     pub fn finish(&mut self) {
+        if self.raw_content_type.is_some() {
+            self.ended = true;
+            return;
+        }
         if !self.streaming {
             match serde_json::from_slice::<Value>(&self.pending) {
                 Ok(v) => {
@@ -238,5 +297,76 @@ mod tests {
         c.finish();
         assert!(c.failed && c.ended);
         assert!(c.usage.input.is_none());
+    }
+    #[test]
+    fn responses_api_stream_non_stream_and_failed_events() {
+        let mut stream = Collector::new(false, true);
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":16},\"output_tokens\":8,\"output_tokens_details\":{\"reasoning_tokens\":2}}}}\n\n"
+        );
+        stream.feed(sse.as_bytes());
+        stream.finish();
+        assert_eq!(stream.parse_errors, 0);
+        assert!(stream.first_token && stream.ended && !stream.failed);
+        assert_eq!(stream.response_id.as_deref(), Some("resp_stream_1"));
+        assert_eq!(stream.finish_reason.as_deref(), Some("completed"));
+        assert_eq!(stream.usage.input, Some(40));
+        assert_eq!(stream.usage.cache_read, Some(16));
+        assert_eq!(stream.usage.output, Some(8));
+        assert_eq!(stream.usage.reasoning, Some(2));
+
+        let mut non_stream = Collector::new(false, false);
+        let json_body = serde_json::json!({
+            "id": "resp_sync_1",
+            "object": "response",
+            "status": "completed",
+            "usage": {
+                "input_tokens": 25,
+                "output_tokens": 5,
+                "input_tokens_details": {"cached_tokens": 10},
+                "output_tokens_details": {"reasoning_tokens": 1}
+            }
+        });
+        non_stream.feed(json_body.to_string().as_bytes());
+        non_stream.finish();
+        assert!(non_stream.ended && !non_stream.failed);
+        assert_eq!(non_stream.response_id.as_deref(), Some("resp_sync_1"));
+        assert_eq!(non_stream.finish_reason.as_deref(), Some("completed"));
+        assert_eq!(non_stream.usage.input, Some(25));
+        assert_eq!(non_stream.usage.output, Some(5));
+        assert_eq!(non_stream.usage.cache_read, Some(10));
+        assert_eq!(non_stream.usage.reasoning, Some(1));
+
+        let mut failed = Collector::new(false, true);
+        failed.feed(b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_fail_1\",\"status\":\"failed\"}}\n\n");
+        failed.finish();
+        assert!(failed.failed);
+        assert_eq!(failed.response_id.as_deref(), Some("resp_fail_1"));
+    }
+    #[test]
+    fn raw_binary_collector_and_media_sse_events() {
+        let mut raw = Collector::raw("audio/mpeg".into());
+        let payload = b"\x00\xff\xfeRIFFbinary";
+        raw.feed(payload);
+        raw.finish();
+        assert_eq!(raw.parse_errors, 0);
+        assert!(raw.ended && raw.first_token && !raw.failed);
+        assert_eq!(raw.bytes, payload.len());
+        assert!(!raw.truncated);
+
+        let mut sse = Collector::new(false, true);
+        sse.feed(
+            b"data: {\"type\":\"transcript.text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"transcript.text.done\",\"text\":\"hi\",\"usage\":{\"type\":\"tokens\",\"input_tokens\":10,\"output_tokens\":2}}\n\n",
+        );
+        sse.finish();
+        assert_eq!(sse.parse_errors, 0);
+        assert!(sse.first_token && sse.ended && !sse.failed);
+        assert_eq!(sse.usage.input, Some(10));
+        assert_eq!(sse.usage.output, Some(2));
     }
 }

@@ -48,7 +48,7 @@ impl Redactor {
     }
     pub fn text(&self, s: &str) -> String {
         static TOKENS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-            Regex::new(r"(?i)(?:bearer\s+[a-z0-9._~+/=-]+|(?:sk-|hub-|gh[pousr]_)[a-z0-9_-]{12,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)").unwrap()
+            Regex::new(r"(?i)(?:bearer\s+[a-z0-9._~+/=-]+|(?:sk-|ek_|hub-|gh[pousr]_)[a-z0-9._-]{12,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)").unwrap()
         });
         let mut out = s.to_string();
         for k in &self.secrets {
@@ -144,10 +144,19 @@ impl Redactor {
                         ]
                         .iter()
                         .any(|n| k.eq_ignore_ascii_case(n));
+                        let large_b64 = ["b64_json", "audio", "data"]
+                            .iter()
+                            .any(|n| k.eq_ignore_ascii_case(n))
+                            && v.as_str().is_some_and(|s| s.len() > 1024);
                         (
                             k.clone(),
                             if sensitive {
                                 json!("[REDACTED]")
+                            } else if large_b64 {
+                                json!(format!(
+                                    "[OMITTED_BASE64 len={}]",
+                                    v.as_str().map_or(0, str::len)
+                                ))
                             } else {
                                 self.value(v)
                             },
@@ -461,6 +470,48 @@ impl Flight {
         self.record.streaming = v["stream"] == true;
         self.collector = Collector::new(self.record.protocol == "anthropic", self.record.streaming);
     }
+    pub fn set_model_and_meta(
+        &mut self,
+        model: Option<&str>,
+        request_meta: Value,
+        streaming: bool,
+    ) {
+        self.record.model = model.map(|s| self.redactor.text(s));
+        if self.capture {
+            self.record.request = self.redactor.value(&request_meta);
+        }
+        self.record.streaming = streaming;
+        self.collector = Collector::new(self.record.protocol == "anthropic", streaming);
+    }
+    pub fn response_content_type(&mut self, content_type: &str) {
+        let lower = content_type.to_ascii_lowercase();
+        let mime = lower.split(';').next().unwrap_or("").trim();
+        if mime == "text/event-stream" {
+            self.record.streaming = true;
+            self.collector = Collector::new(self.record.protocol == "anthropic", true);
+        } else if mime == "application/json" || mime.ends_with("+json") {
+            self.record.streaming = false;
+            self.collector = Collector::new(self.record.protocol == "anthropic", false);
+        } else {
+            self.record.streaming = false;
+            self.collector = Collector::raw(content_type.to_string());
+        }
+    }
+    pub fn set_usage_and_response(
+        &mut self,
+        response_id: Option<String>,
+        usage: Usage,
+        response_meta: Value,
+    ) {
+        if let Some(id) = response_id {
+            self.collector.response_id = Some(id);
+        }
+        self.collector.usage = usage;
+        self.collector.ended = true;
+        if self.capture {
+            self.record.response = self.redactor.value(&response_meta);
+        }
+    }
     pub fn forwarded(&mut self, provider: &str, v: &Value) {
         self.record.provider = Some(provider.into());
         if self.capture {
@@ -512,7 +563,14 @@ impl Flight {
         .into();
         self.record.error = error.map(String::from);
         if self.capture && self.record.response.is_null() {
-            self.record.response = self.redactor.events(&self.collector.events);
+            if let Some(ct) = &self.collector.raw_content_type {
+                self.record.response = json!({
+                    "content_type": ct,
+                    "bytes": self.collector.bytes
+                });
+            } else {
+                self.record.response = self.redactor.events(&self.collector.events);
+            }
         }
         self.stage("complete");
         if self.store.save(&self.record).is_err() {
@@ -814,5 +872,23 @@ mod correlation_tests {
             s.stats(&Filter::default()).unwrap()["summary"]["requests"],
             2
         );
+    }
+    #[test]
+    fn redacts_ephemeral_realtime_tokens_and_omits_large_base64() {
+        let t = tempfile::tempdir().unwrap();
+        config::init(t.path()).unwrap();
+        let r = Redactor::new(t.path());
+        let big_b64 = "A".repeat(2048);
+        let v = json!({
+            "value": "ek_live_secret_1234567890abcdef",
+            "data": [{"b64_json": big_b64}],
+            "audio": {"data": big_b64}
+        });
+        let redacted = r.value(&v);
+        let serialized = redacted.to_string();
+        assert!(!serialized.contains("ek_live_secret_1234567890abcdef"));
+        assert!(serialized.contains("[REDACTED]"));
+        assert!(serialized.contains("[OMITTED_BASE64 len=2048]"));
+        assert!(!serialized.contains(&"A".repeat(128)));
     }
 }

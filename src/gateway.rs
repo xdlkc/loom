@@ -6,7 +6,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -73,13 +73,32 @@ pub fn classify_402(body: &Value) -> (&'static str, &'static str) {
         )
     }
 }
+pub fn classify_429(body: &Value) -> Option<(&'static str, &'static str)> {
+    let categories: Vec<&str> = ["/error/type", "/error/code", "/type", "/code"]
+        .iter()
+        .filter_map(|p| body.pointer(p).and_then(Value::as_str))
+        .collect();
+    if categories.contains(&"insufficient_quota") {
+        Some((
+            "insufficient_credit",
+            "UPSTREAM_429 [insufficient_credit]: 上游账户余额或赠金已用尽（insufficient_quota），请前往对应平台账单页确认余额与计费上限。",
+        ))
+    } else {
+        None
+    }
+}
 fn upstream_error(native: bool, status: u16, body: &Value) -> Response {
     let code = format!("UPSTREAM_{status}");
-    if status != 402 {
-        return err(native, status, &code);
+    if status == 402 {
+        let (_, message) = classify_402(body);
+        return err_message(native, status, &code, message);
     }
-    let (_, message) = classify_402(body);
-    err_message(native, status, &code, message)
+    if status == 429
+        && let Some((_, message)) = classify_429(body)
+    {
+        return err_message(native, status, &code, message);
+    }
+    err(native, status, &code)
 }
 fn recorded_error(trace: &mut Option<Flight>, native: bool, status: u16, code: &str) -> Response {
     if let Some(t) = trace {
@@ -108,12 +127,19 @@ fn transport_error(
         &format!("UPSTREAM_UNAVAILABLE [{category}]: {hint}"),
     )
 }
-fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
+pub fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
     h.get(k).and_then(|v| v.to_str().ok())
 }
 fn extension_origin(h: &HeaderMap) -> bool {
     header(h, "origin")
         .is_some_and(|o| o.starts_with("chrome-extension://") || o.starts_with("moz-extension://"))
+}
+pub fn check_loopback_headers(h: &HeaderMap, port: u16) -> bool {
+    [format!("127.0.0.1:{port}"), format!("localhost:{port}")]
+        .iter()
+        .any(|v| Some(v.as_str()) == header(h, "host"))
+        && (!h.contains_key("origin") || extension_origin(h))
+        && (header(h, "sec-fetch-site") != Some("cross-site") || extension_origin(h))
 }
 fn equal(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
@@ -181,45 +207,364 @@ pub fn normalize(v: &mut Value) -> Result<()> {
 pub fn router(app: App) -> Router {
     Router::new()
         .route("/health", get(handle))
-        .route("/v1/models", get(handle))
-        .route("/v1/chat/completions", post(handle))
-        .route("/v1/messages", post(handle))
-        .fallback(handle)
+        .route("/v1/realtime", get(crate::realtime::handle_ws))
+        .route(
+            "/p/{prefix}/v1/realtime",
+            get(crate::realtime::handle_provider_ws),
+        )
+        .fallback(axum::routing::any(handle))
         .with_state(app)
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum EndpointKind {
+    ModelsList,
+    Messages,
+    ChatCompletions,
+    Responses,
+    ModelJson {
+        proto: &'static str,
+        apply_max_tokens: bool,
+        model_optional_with_provider: bool,
+    },
+    ModelMultipart,
+    ResourceProxy {
+        proto: &'static str,
+    },
+}
+
+fn valid_prefix_str(s: &str) -> bool {
+    !s.is_empty()
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn parse_gateway_path(raw: &str) -> std::result::Result<(Option<String>, String), &'static str> {
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains("..")
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return Err("INVALID_PATH");
+    }
+    if let Some(rest) = raw.strip_prefix("/p/") {
+        let Some((prefix, tail)) = rest.split_once("/v1/") else {
+            return Err("ENDPOINT_NOT_SUPPORTED");
+        };
+        if !valid_prefix_str(prefix) || tail.is_empty() || tail.ends_with('/') {
+            return Err("ENDPOINT_NOT_SUPPORTED");
+        }
+        Ok((Some(prefix.to_string()), tail.to_string()))
+    } else if let Some(tail) = raw.strip_prefix("/v1/") {
+        if tail.is_empty() || tail.ends_with('/') {
+            return Err("ENDPOINT_NOT_SUPPORTED");
+        }
+        Ok((None, tail.to_string()))
+    } else {
+        Err("ENDPOINT_NOT_SUPPORTED")
+    }
+}
+
+fn classify_endpoint(
+    method: &str,
+    path_prefix: Option<&str>,
+    has_provider_header: bool,
+    subpath: &str,
+) -> Option<EndpointKind> {
+    match (method, subpath) {
+        ("GET", "models") => {
+            if path_prefix.is_none() && !has_provider_header {
+                Some(EndpointKind::ModelsList)
+            } else {
+                Some(EndpointKind::ResourceProxy { proto: "openai" })
+            }
+        }
+        ("GET", s) if s.starts_with("models/") && s.len() > "models/".len() => {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("POST", "messages") if path_prefix.is_none() => Some(EndpointKind::Messages),
+        ("POST", "chat/completions") => Some(EndpointKind::ChatCompletions),
+        ("POST", "responses") => Some(EndpointKind::Responses),
+        ("POST", "completions") => Some(EndpointKind::ModelJson {
+            proto: "openai",
+            apply_max_tokens: true,
+            model_optional_with_provider: false,
+        }),
+        ("POST", "embeddings" | "images/generations" | "audio/speech" | "moderations") => {
+            Some(EndpointKind::ModelJson {
+                proto: "openai",
+                apply_max_tokens: false,
+                model_optional_with_provider: false,
+            })
+        }
+        (
+            "POST",
+            "realtime/sessions" | "realtime/client_secrets" | "realtime/transcription_sessions",
+        ) => Some(EndpointKind::ModelJson {
+            proto: "openai-realtime",
+            apply_max_tokens: false,
+            model_optional_with_provider: true,
+        }),
+        ("POST", "responses/input_tokens" | "responses/compact") => Some(EndpointKind::ModelJson {
+            proto: "openai-responses",
+            apply_max_tokens: false,
+            model_optional_with_provider: true,
+        }),
+        (
+            "POST",
+            "audio/transcriptions" | "audio/translations" | "images/edits" | "images/variations",
+        ) => Some(EndpointKind::ModelMultipart),
+        ("POST", "realtime/calls") => Some(EndpointKind::ResourceProxy {
+            proto: "openai-realtime",
+        }),
+        ("GET" | "POST", "files") => Some(EndpointKind::ResourceProxy { proto: "openai" }),
+        ("GET" | "DELETE", s)
+            if s.strip_prefix("files/")
+                .is_some_and(|r| !r.is_empty() && !r.contains('/')) =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("GET", s)
+            if s.strip_prefix("files/")
+                .and_then(|r| r.strip_suffix("/content"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("GET" | "POST", "batches") => Some(EndpointKind::ResourceProxy { proto: "openai" }),
+        ("GET", s)
+            if s.strip_prefix("batches/")
+                .is_some_and(|r| !r.is_empty() && !r.contains('/')) =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("POST", s)
+            if s.strip_prefix("batches/")
+                .and_then(|r| r.strip_suffix("/cancel"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        ("GET" | "DELETE", s)
+            if s.strip_prefix("responses/")
+                .is_some_and(|r| !r.is_empty() && !r.contains('/')) =>
+        {
+            Some(EndpointKind::ResourceProxy {
+                proto: "openai-responses",
+            })
+        }
+        ("POST", s)
+            if s.strip_prefix("responses/")
+                .and_then(|r| r.strip_suffix("/cancel"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
+            Some(EndpointKind::ResourceProxy {
+                proto: "openai-responses",
+            })
+        }
+        ("GET", s)
+            if s.strip_prefix("responses/")
+                .and_then(|r| r.strip_suffix("/input_items"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
+            Some(EndpointKind::ResourceProxy {
+                proto: "openai-responses",
+            })
+        }
+        ("GET" | "POST" | "DELETE", s)
+            if s == "vector_stores"
+                || s.starts_with("vector_stores/")
+                || s == "uploads"
+                || s.starts_with("uploads/")
+                || s == "containers"
+                || s.starts_with("containers/")
+                || s.starts_with("fine_tuning/") =>
+        {
+            Some(EndpointKind::ResourceProxy { proto: "openai" })
+        }
+        _ => None,
+    }
+}
+
+fn build_upstream_url(base_url: &str, subpath: &str, query: Option<&str>) -> Result<String> {
+    let base = reqwest::Url::parse(base_url)?;
+    let mut url = format!("{}/{}", base_url.trim_end_matches('/'), subpath);
+    if let Some(q) = query.filter(|s| !s.is_empty()) {
+        if q.contains('#') || q.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("INVALID_QUERY".into());
+        }
+        url.push('?');
+        url.push_str(q);
+    }
+    let parsed = reqwest::Url::parse(&url)?;
+    if parsed.scheme() != base.scheme()
+        || parsed.host_str() != base.host_str()
+        || parsed.port_or_known_default() != base.port_or_known_default()
+    {
+        return Err("INVALID_PATH".into());
+    }
+    Ok(url)
+}
+
+fn model_pointer(subpath: &str, body: &Value) -> &'static str {
+    match subpath {
+        "realtime/client_secrets" if body.pointer("/session/model").is_some() => "/session/model",
+        "realtime/transcription_sessions"
+            if body.pointer("/input_audio_transcription/model").is_some() =>
+        {
+            "/input_audio_transcription/model"
+        }
+        _ => "/model",
+    }
+}
+
+fn set_json_pointer(body: &mut Value, ptr: &str, val: Value) {
+    match ptr {
+        "/session/model" => {
+            if let Some(obj) = body.get_mut("session").and_then(Value::as_object_mut) {
+                obj.insert("model".into(), val);
+            }
+        }
+        "/input_audio_transcription/model" => {
+            if let Some(obj) = body
+                .get_mut("input_audio_transcription")
+                .and_then(Value::as_object_mut)
+            {
+                obj.insert("model".into(), val);
+            }
+        }
+        _ => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".into(), val);
+            }
+        }
+    }
+}
+
+fn resolve_explicit_provider(
+    registry: &Value,
+    prefix: &str,
+) -> std::result::Result<(String, Value), &'static str> {
+    if !valid_prefix_str(prefix) {
+        return Err("UNKNOWN_PROVIDER");
+    }
+    match config::find_provider(registry, prefix) {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => Err("UNKNOWN_PROVIDER"),
+        Err(_) => Err("REGISTRY_INVALID"),
+    }
+}
+
+fn resolve_model_route(
+    registry: &Value,
+    explicit_prefix: Option<&str>,
+    raw_model: &str,
+) -> std::result::Result<(String, Value, String, String), &'static str> {
+    if let Some(prefix) = explicit_prefix {
+        let (pid, p) = resolve_explicit_provider(registry, prefix)?;
+        let upstream_m = raw_model
+            .strip_prefix(&format!("{prefix}/"))
+            .unwrap_or(raw_model)
+            .to_string();
+        if !config::valid_model_id(&upstream_m) {
+            return Err("UNKNOWN_MODEL");
+        }
+        if config::model_disabled(&p, &upstream_m) {
+            return Err("MODEL_DISABLED");
+        }
+        let display = format!("{prefix}/{upstream_m}");
+        Ok((pid, p, upstream_m, display))
+    } else {
+        let Some((prefix, upstream_m)) = raw_model.split_once('/') else {
+            return Err("PROVIDER_REQUIRED");
+        };
+        if !valid_prefix_str(prefix) {
+            return Err("UNKNOWN_MODEL");
+        }
+        let (pid, p) = match config::find_provider(registry, prefix) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Err("UNKNOWN_MODEL"),
+            Err(_) => return Err("REGISTRY_INVALID"),
+        };
+        if !config::valid_model_id(upstream_m) {
+            return Err("UNKNOWN_MODEL");
+        }
+        if config::model_disabled(&p, upstream_m) {
+            return Err("MODEL_DISABLED");
+        }
+        Ok((pid, p, upstream_m.to_string(), raw_model.to_string()))
+    }
+}
+
+fn valid_openai_beta(beta: &str) -> bool {
+    !beta.is_empty()
+        && beta.len() <= 1024
+        && beta
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_,.-=".contains(&b))
+}
+
 async fn handle(State(app): State<App>, req: Request) -> Response {
     let path = req.uri().path().to_string();
+    let req_query = req.uri().query().map(String::from);
+    let method = req.method().as_str().to_string();
     let h = req.headers().clone();
-    let native = path == "/v1/messages"
+    let preliminary_native = path == "/v1/messages"
         || h.contains_key("anthropic-version")
         || h.contains_key("x-api-key");
-    if ![
-        format!("127.0.0.1:{}", app.port),
-        format!("localhost:{}", app.port),
-    ]
-    .iter()
-    .any(|v| Some(v.as_str()) == header(&h, "host"))
-        || (h.contains_key("origin") && !extension_origin(&h))
-        || (header(&h, "sec-fetch-site") == Some("cross-site") && !extension_origin(&h))
-    {
-        return err(native, 403, "LOCAL_CLIENTS_ONLY");
+    if !check_loopback_headers(&h, app.port) {
+        return err(preliminary_native, 403, "LOCAL_CLIENTS_ONLY");
     }
-    if path == "/health" && req.method() == "GET" {
+    if path == "/health" && method == "GET" {
         return Json(json!({"ok":true,"service":"local-model-hub","runtime":"rust"}))
             .into_response();
     }
-    let mut trace = if req.method() == "POST" {
-        app.telemetry.clone().map(|store| {
-            Flight::start(
-                store,
-                &app.dir,
-                &h,
-                if native { "anthropic" } else { "openai" },
-            )
-        })
-    } else {
-        None
+
+    let (path_prefix, subpath) = match parse_gateway_path(&path) {
+        Ok(v) => v,
+        Err(code) => {
+            let status = if code == "INVALID_PATH" { 400 } else { 404 };
+            return err(preliminary_native, status, code);
+        }
     };
+
+    let header_prefix = header(&h, "x-loom-provider")
+        .map(str::trim)
+        .map(String::from);
+    let endpoint = match classify_endpoint(
+        &method,
+        path_prefix.as_deref(),
+        header_prefix.is_some(),
+        &subpath,
+    ) {
+        Some(ep) => ep,
+        None => return err(preliminary_native, 404, "ENDPOINT_NOT_SUPPORTED"),
+    };
+
+    let native = matches!(endpoint, EndpointKind::Messages)
+        || (matches!(endpoint, EndpointKind::ModelsList)
+            && (h.contains_key("anthropic-version") || h.contains_key("x-api-key")));
+
+    let telemetry_proto = match endpoint {
+        EndpointKind::Messages => Some("anthropic"),
+        EndpointKind::Responses => Some("openai-responses"),
+        EndpointKind::ModelJson { proto, .. } | EndpointKind::ResourceProxy { proto } => {
+            Some(proto)
+        }
+        EndpointKind::ChatCompletions | EndpointKind::ModelMultipart => Some("openai"),
+        EndpointKind::ModelsList => None,
+    };
+
+    let mut trace = telemetry_proto.and_then(|proto| {
+        app.telemetry
+            .clone()
+            .map(|store| Flight::start(store, &app.dir, &h, proto))
+    });
+
     let key = match tokio::fs::read_to_string(app.dir.join("hub.key")).await {
         Ok(v) => v,
         Err(_) => return recorded_error(&mut trace, native, 503, "LOCAL_KEY_UNAVAILABLE"),
@@ -230,109 +575,464 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
     if let Some(t) = &mut trace {
         t.stage("authenticated");
     }
+
     let registry = match config::read(&app.dir.join("providers.json")) {
         Ok(v) => v,
         Err(_) => return recorded_error(&mut trace, native, 503, "REGISTRY_INVALID"),
     };
-    let models = match config::catalog(&registry) {
-        Ok(v) => v,
-        Err(_) => return recorded_error(&mut trace, native, 503, "REGISTRY_INVALID"),
-    };
-    if path == "/v1/models" && req.method() == "GET" {
-        let data:Vec<_>=models.iter().filter(|m|!native||config::anthropic(&m.p).ok().flatten().is_some()).map(|m|if native{json!({"id":m.id,"type":"model","display_name":m.m["name"],"created_at":"1970-01-01T00:00:00Z"})}else{json!({"id":m.id,"object":"model","owned_by":m.p["name"],"name":m.m["name"],"billing":m.p["billing"],"context_window":m.m["contextWindow"],"max_output_tokens":m.m["maxTokens"]})}).collect();
-        return Json(if native{json!({"data":data,"has_more":false,"first_id":data.first().map(|v|&v["id"]),"last_id":data.last().map(|v|&v["id"])})}else{json!({"object":"list","data":data})}).into_response();
+
+    if matches!(endpoint, EndpointKind::ModelsList) {
+        let models = match config::catalog(&registry) {
+            Ok(v) => v,
+            Err(_) => return recorded_error(&mut trace, native, 503, "REGISTRY_INVALID"),
+        };
+        let data: Vec<_> = models
+            .iter()
+            .filter(|m| !native || config::anthropic(&m.p).ok().flatten().is_some())
+            .map(|m| {
+                if native {
+                    json!({"id":m.id,"type":"model","display_name":m.m["name"],"created_at":"1970-01-01T00:00:00Z"})
+                } else {
+                    json!({"id":m.id,"object":"model","owned_by":m.p["name"],"name":m.m["name"],"billing":m.p["billing"],"context_window":m.m["contextWindow"],"max_output_tokens":m.m["maxTokens"]})
+                }
+            })
+            .collect();
+        return Json(if native {
+            json!({"data":data,"has_more":false,"first_id":data.first().map(|v|&v["id"]),"last_id":data.last().map(|v|&v["id"])})
+        } else {
+            json!({"object":"list","data":data})
+        })
+        .into_response();
     }
-    let messages = path == "/v1/messages";
-    if !["/v1/messages", "/v1/chat/completions"].contains(&path.as_str()) || req.method() != "POST"
+
+    if let (Some(pp), Some(hp)) = (path_prefix.as_deref(), header_prefix.as_deref())
+        && pp != hp
     {
-        return recorded_error(&mut trace, native, 404, "ENDPOINT_NOT_SUPPORTED");
+        return recorded_error(&mut trace, native, 400, "PROVIDER_MISMATCH");
     }
-    if !header(&h, "content-type").is_some_and(|s| s.starts_with("application/json")) {
-        return recorded_error(&mut trace, native, 415, "JSON_REQUIRED");
-    }
-    let permit = match app.permits.clone().try_acquire_owned() {
-        Ok(v) => v,
-        Err(_) => return recorded_error(&mut trace, native, 429, "LOCAL_CONCURRENCY_LIMIT"),
-    };
-    let raw = match tokio::time::timeout(
-        Duration::from_secs(30),
-        to_bytes(req.into_body(), 20 * 1024 * 1024),
-    )
-    .await
+    let explicit_prefix = path_prefix.as_deref().or(header_prefix.as_deref());
+    if let Some(hp) = header_prefix.as_deref()
+        && !valid_prefix_str(hp)
     {
-        Ok(Ok(v)) => v,
-        _ => return recorded_error(&mut trace, native, 413, "REQUEST_TOO_LARGE_OR_TIMEOUT"),
-    };
-    let mut body: Value = match serde_json::from_slice(&raw) {
-        Ok(v) => v,
-        Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_JSON"),
-    };
-    if let Some(t) = &mut trace {
-        t.request_body(&body);
+        return recorded_error(&mut trace, native, 400, "UNKNOWN_PROVIDER");
     }
-    let route = match models.iter().find(|m| body["model"] == m.id) {
-        Some(v) => v,
-        None => return recorded_error(&mut trace, native, 400, "UNKNOWN_MODEL"),
-    };
-    if !body["messages"].as_array().is_some_and(|a| !a.is_empty())
-        || body.get("stream").is_some_and(|v| !v.is_boolean())
-    {
-        return recorded_error(&mut trace, native, 400, "INVALID_CHAT_REQUEST");
-    }
-    if messages && normalize(&mut body).is_err() {
-        return recorded_error(&mut trace, native, 400, "INVALID_MESSAGES_REQUEST");
-    }
-    if let Some(t) = &mut trace {
-        t.stage("routed");
-    }
-    let url = if messages {
-        match config::anthropic(&route.p) {
-            Ok(Some(v)) => v,
-            _ => {
-                return recorded_error(
-                    &mut trace,
-                    native,
-                    400,
-                    "ANTHROPIC_NOT_SUPPORTED_BY_PROVIDER",
-                );
-            }
+
+    let permit = if method == "POST" {
+        match app.permits.clone().try_acquire_owned() {
+            Ok(v) => Some(v),
+            Err(_) => return recorded_error(&mut trace, native, 429, "LOCAL_CONCURRENCY_LIMIT"),
         }
     } else {
-        format!(
-            "{}/chat/completions",
-            route.p["baseURL"].as_str().unwrap().trim_end_matches('/')
-        )
+        None
     };
-    #[cfg(test)]
-    let url = app.upstream_override.clone().unwrap_or(url);
-    let max = route.m["maxTokens"].as_u64().unwrap_or(8192);
-    let requested = if messages {
-        body.get("max_tokens")
-    } else {
-        body.get("max_completion_tokens").or(body.get("max_tokens"))
-    };
-    let n = match requested {
-        Some(v) => match v.as_u64() {
-            Some(n) if n > 0 => n,
-            _ => return recorded_error(&mut trace, native, 400, "INVALID_MAX_TOKENS"),
+
+    enum ForwardBody {
+        Json(Value),
+        Raw {
+            bytes: Vec<u8>,
+            content_type: Option<String>,
         },
-        None => max,
-    };
-    body["max_tokens"] = json!(n.min(max));
-    body["model"] = route.m["id"].clone();
-    body.as_object_mut().unwrap().remove("store");
-    body.as_object_mut()
-        .unwrap()
-        .remove("max_completion_tokens");
-    if let Some(t) = &mut trace {
-        let provider = registry["providers"]
-            .as_object()
-            .and_then(|p| p.iter().find(|(_, p)| **p == route.p))
-            .map(|(id, _)| id.as_str())
-            .unwrap_or("unknown");
-        t.forwarded(provider, &body);
     }
-    let upstream_key = match tokio::fs::read_to_string(route.p["keyFile"].as_str().unwrap()).await {
+
+    let (provider_id, provider, upstream_url, forward_body, streaming) = match endpoint {
+        EndpointKind::ModelsList => unreachable!(),
+        EndpointKind::Messages | EndpointKind::ChatCompletions | EndpointKind::Responses => {
+            if !header(&h, "content-type").is_some_and(|s| s.starts_with("application/json")) {
+                return recorded_error(&mut trace, native, 415, "JSON_REQUIRED");
+            }
+            let raw = match tokio::time::timeout(
+                Duration::from_secs(30),
+                to_bytes(req.into_body(), 20 * 1024 * 1024),
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                _ => {
+                    return recorded_error(&mut trace, native, 413, "REQUEST_TOO_LARGE_OR_TIMEOUT");
+                }
+            };
+            let mut body: Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_JSON"),
+            };
+            if let Some(t) = &mut trace {
+                t.request_body(&body);
+            }
+
+            let messages = matches!(endpoint, EndpointKind::Messages);
+            let responses = matches!(endpoint, EndpointKind::Responses);
+            let raw_model = body["model"].as_str().unwrap_or("").to_string();
+
+            let (pid, prov, upstream_model_id, model_cfg): (String, Value, String, Option<Value>) =
+                if let Some(prefix) = explicit_prefix {
+                    let (pid, prov, up_m, _) =
+                        match resolve_model_route(&registry, Some(prefix), &raw_model) {
+                            Ok(v) => v,
+                            Err(code) => return recorded_error(&mut trace, native, 400, code),
+                        };
+                    let cfg = match config::find_provider_model(&prov, &up_m) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return recorded_error(&mut trace, native, 503, "REGISTRY_INVALID");
+                        }
+                    };
+                    (pid, prov, up_m, cfg)
+                } else {
+                    let models = match config::catalog(&registry) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return recorded_error(&mut trace, native, 503, "REGISTRY_INVALID");
+                        }
+                    };
+                    let route = match models.iter().find(|m| body["model"] == m.id) {
+                        Some(v) => v,
+                        None => return recorded_error(&mut trace, native, 400, "UNKNOWN_MODEL"),
+                    };
+                    let pid = registry["providers"]
+                        .as_object()
+                        .and_then(|p| p.iter().find(|(_, p)| **p == route.p))
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_else(|| "unknown".into());
+                    let up_m = route.m["id"].as_str().unwrap_or("").to_string();
+                    (pid, route.p.clone(), up_m, Some(route.m.clone()))
+                };
+
+            if responses {
+                if !body
+                    .get("input")
+                    .is_some_and(|v| v.is_string() || v.as_array().is_some_and(|a| !a.is_empty()))
+                    || body.get("stream").is_some_and(|v| !v.is_boolean())
+                {
+                    return recorded_error(&mut trace, native, 400, "INVALID_RESPONSES_REQUEST");
+                }
+            } else if !body["messages"].as_array().is_some_and(|a| !a.is_empty())
+                || body.get("stream").is_some_and(|v| !v.is_boolean())
+            {
+                return recorded_error(&mut trace, native, 400, "INVALID_CHAT_REQUEST");
+            }
+            if messages && normalize(&mut body).is_err() {
+                return recorded_error(&mut trace, native, 400, "INVALID_MESSAGES_REQUEST");
+            }
+            if let Some(t) = &mut trace {
+                t.stage("routed");
+            }
+            let url = if messages {
+                match config::anthropic(&prov) {
+                    Ok(Some(v)) => v,
+                    _ => {
+                        return recorded_error(
+                            &mut trace,
+                            native,
+                            400,
+                            "ANTHROPIC_NOT_SUPPORTED_BY_PROVIDER",
+                        );
+                    }
+                }
+            } else {
+                match build_upstream_url(
+                    prov["baseURL"].as_str().unwrap(),
+                    &subpath,
+                    req_query.as_deref(),
+                ) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let code = if e.to_string() == "INVALID_PATH" {
+                            "INVALID_PATH"
+                        } else {
+                            "INVALID_QUERY"
+                        };
+                        return recorded_error(&mut trace, native, 400, code);
+                    }
+                }
+            };
+
+            let ceiling = model_cfg
+                .as_ref()
+                .map(|m| m["maxTokens"].as_u64().unwrap_or(8192));
+            let model_json = model_cfg.unwrap_or(Value::Null);
+            if responses {
+                if let Some(v) = body.get("max_output_tokens") {
+                    let Some(n) = v.as_u64().filter(|n| *n > 0) else {
+                        return recorded_error(&mut trace, native, 400, "INVALID_MAX_TOKENS");
+                    };
+                    let final_n = ceiling.map_or(n, |max| n.min(max));
+                    body["max_output_tokens"] = json!(final_n);
+                } else if let Some(max) = ceiling {
+                    body["max_output_tokens"] = json!(max);
+                }
+                body["model"] = json!(upstream_model_id);
+            } else {
+                let requested = if messages {
+                    body.get("max_tokens")
+                } else {
+                    body.get("max_completion_tokens").or(body.get("max_tokens"))
+                };
+                let resolved_max = match requested {
+                    Some(v) => {
+                        let Some(n) = v.as_u64().filter(|n| *n > 0) else {
+                            return recorded_error(&mut trace, native, 400, "INVALID_MAX_TOKENS");
+                        };
+                        Some(ceiling.map_or(n, |max| n.min(max)))
+                    }
+                    None => ceiling,
+                };
+                if let Some(clamped) = resolved_max {
+                    if !messages && config::uses_max_completion_tokens(&prov, &model_json) {
+                        body["max_completion_tokens"] = json!(clamped);
+                        body.as_object_mut().unwrap().remove("max_tokens");
+                    } else {
+                        body["max_tokens"] = json!(clamped);
+                        body.as_object_mut()
+                            .unwrap()
+                            .remove("max_completion_tokens");
+                    }
+                }
+                body["model"] = json!(upstream_model_id);
+                body.as_object_mut().unwrap().remove("store");
+            }
+            let streaming = body["stream"] == true;
+            if let Some(t) = &mut trace {
+                t.forwarded(&pid, &body);
+            }
+            (pid, prov, url, ForwardBody::Json(body), streaming)
+        }
+        EndpointKind::ModelJson {
+            apply_max_tokens,
+            model_optional_with_provider,
+            ..
+        } => {
+            if !header(&h, "content-type").is_some_and(|s| s.starts_with("application/json")) {
+                return recorded_error(&mut trace, native, 415, "JSON_REQUIRED");
+            }
+            let raw = match tokio::time::timeout(
+                Duration::from_secs(30),
+                to_bytes(req.into_body(), 20 * 1024 * 1024),
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                _ => {
+                    return recorded_error(&mut trace, native, 413, "REQUEST_TOO_LARGE_OR_TIMEOUT");
+                }
+            };
+            let mut body: Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_JSON"),
+            };
+            if body.get("stream").is_some_and(|v| !v.is_boolean()) {
+                return recorded_error(&mut trace, native, 400, "INVALID_JSON");
+            }
+            if let Some(t) = &mut trace {
+                t.request_body(&body);
+            }
+
+            let ptr = model_pointer(&subpath, &body);
+            let raw_model = body.pointer(ptr).and_then(Value::as_str).map(String::from);
+
+            let (pid, prov, upstream_model_opt) = match raw_model {
+                Some(ref rm) if !rm.trim().is_empty() => {
+                    let (pid, prov, up_m, _) =
+                        match resolve_model_route(&registry, explicit_prefix, rm.trim()) {
+                            Ok(v) => v,
+                            Err(code) => return recorded_error(&mut trace, native, 400, code),
+                        };
+                    set_json_pointer(&mut body, ptr, json!(up_m));
+                    (pid, prov, Some(up_m))
+                }
+                _ if model_optional_with_provider => {
+                    let Some(prefix) = explicit_prefix else {
+                        return recorded_error(&mut trace, native, 400, "PROVIDER_REQUIRED");
+                    };
+                    let (pid, prov) = match resolve_explicit_provider(&registry, prefix) {
+                        Ok(v) => v,
+                        Err(code) => return recorded_error(&mut trace, native, 400, code),
+                    };
+                    (pid, prov, None)
+                }
+                _ => {
+                    return recorded_error(&mut trace, native, 400, "UNKNOWN_MODEL");
+                }
+            };
+
+            if apply_max_tokens
+                && let Some(ref up_m) = upstream_model_opt
+                && let Ok(Some(cfg)) = config::find_provider_model(&prov, up_m)
+            {
+                let max = cfg["maxTokens"].as_u64().unwrap_or(8192);
+                if let Some(v) = body.get("max_tokens") {
+                    let Some(n) = v.as_u64().filter(|n| *n > 0) else {
+                        return recorded_error(&mut trace, native, 400, "INVALID_MAX_TOKENS");
+                    };
+                    body["max_tokens"] = json!(n.min(max));
+                }
+            }
+
+            if let Some(t) = &mut trace {
+                t.stage("routed");
+                t.forwarded(&pid, &body);
+            }
+            let url = match build_upstream_url(
+                prov["baseURL"].as_str().unwrap(),
+                &subpath,
+                req_query.as_deref(),
+            ) {
+                Ok(u) => u,
+                Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_PATH"),
+            };
+            let streaming = body["stream"] == true;
+            (pid, prov, url, ForwardBody::Json(body), streaming)
+        }
+        EndpointKind::ModelMultipart => {
+            let ct = header(&h, "content-type").unwrap_or("").to_string();
+            let Some(boundary) = crate::multipart::extract_boundary(&ct) else {
+                return recorded_error(&mut trace, native, 415, "MULTIPART_REQUIRED");
+            };
+            let raw = match tokio::time::timeout(
+                Duration::from_secs(60),
+                to_bytes(req.into_body(), 25 * 1024 * 1024),
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                _ => {
+                    return recorded_error(&mut trace, native, 413, "REQUEST_TOO_LARGE_OR_TIMEOUT");
+                }
+            };
+
+            let mut resolved: Option<(String, Value, String)> = None;
+            let mut route_err: Option<&'static str> = None;
+            let rewritten = match crate::multipart::rewrite_model(&raw, &boundary, |orig| {
+                match resolve_model_route(&registry, explicit_prefix, orig) {
+                    Ok((pid, prov, up_m, disp)) => {
+                        resolved = Some((pid, prov, disp));
+                        Ok(up_m)
+                    }
+                    Err(code) => {
+                        route_err = Some(code);
+                        Err(code.into())
+                    }
+                }
+            }) {
+                Ok(r) => r,
+                Err(_) => {
+                    return recorded_error(
+                        &mut trace,
+                        native,
+                        400,
+                        route_err.unwrap_or("INVALID_MULTIPART"),
+                    );
+                }
+            };
+
+            let Some((pid, prov, display_model)) = resolved else {
+                return recorded_error(&mut trace, native, 400, "UNKNOWN_MODEL");
+            };
+            let streaming = rewritten.summary["fields"]["stream"]
+                .as_str()
+                .is_some_and(|s| s == "true");
+            if let Some(t) = &mut trace {
+                t.set_model_and_meta(Some(&display_model), rewritten.summary.clone(), streaming);
+                t.stage("routed");
+                t.forwarded(&pid, &rewritten.summary);
+            }
+            let url = match build_upstream_url(
+                prov["baseURL"].as_str().unwrap(),
+                &subpath,
+                req_query.as_deref(),
+            ) {
+                Ok(u) => u,
+                Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_PATH"),
+            };
+            (
+                pid,
+                prov,
+                url,
+                ForwardBody::Raw {
+                    bytes: rewritten.body,
+                    content_type: Some(ct),
+                },
+                streaming,
+            )
+        }
+        EndpointKind::ResourceProxy { .. } => {
+            let Some(prefix) = explicit_prefix else {
+                return recorded_error(&mut trace, native, 400, "PROVIDER_REQUIRED");
+            };
+            let (pid, prov) = match resolve_explicit_provider(&registry, prefix) {
+                Ok(v) => v,
+                Err(code) => return recorded_error(&mut trace, native, 400, code),
+            };
+            let raw = match tokio::time::timeout(
+                Duration::from_secs(60),
+                to_bytes(req.into_body(), 25 * 1024 * 1024),
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                _ => {
+                    return recorded_error(&mut trace, native, 413, "REQUEST_TOO_LARGE_OR_TIMEOUT");
+                }
+            };
+            let req_ct = header(&h, "content-type").map(String::from);
+            let meta = if let Some(boundary) = req_ct
+                .as_deref()
+                .and_then(crate::multipart::extract_boundary)
+            {
+                crate::multipart::summarize(&raw, &boundary)
+            } else if req_ct
+                .as_deref()
+                .is_some_and(|s| s.starts_with("application/json"))
+                && !raw.is_empty()
+            {
+                serde_json::from_slice::<Value>(&raw).unwrap_or_else(
+                    |_| json!({"method": method, "path": subpath, "bytes": raw.len()}),
+                )
+            } else {
+                json!({"method": method, "path": subpath, "query": req_query, "bytes": raw.len()})
+            };
+            if let Some(t) = &mut trace {
+                t.set_model_and_meta(None, meta.clone(), false);
+                t.stage("routed");
+                t.forwarded(&pid, &meta);
+            }
+            let url = match build_upstream_url(
+                prov["baseURL"].as_str().unwrap(),
+                &subpath,
+                req_query.as_deref(),
+            ) {
+                Ok(u) => u,
+                Err(_) => return recorded_error(&mut trace, native, 400, "INVALID_PATH"),
+            };
+            (
+                pid,
+                prov,
+                url,
+                ForwardBody::Raw {
+                    bytes: raw.to_vec(),
+                    content_type: req_ct,
+                },
+                false,
+            )
+        }
+    };
+
+    #[cfg(test)]
+    let url = match &app.upstream_override {
+        Some(ovr) => {
+            if let Some(q) = req_query.as_deref().filter(|s| !s.is_empty()) {
+                format!("{ovr}?{q}")
+            } else {
+                ovr.clone()
+            }
+        }
+        None => upstream_url,
+    };
+    #[cfg(not(test))]
+    let url = upstream_url;
+
+    let _ = &provider_id;
+    let upstream_key = match tokio::fs::read_to_string(provider["keyFile"].as_str().unwrap()).await
+    {
         Ok(v) => v,
         Err(_) => return recorded_error(&mut trace, native, 503, "PROVIDER_KEY_UNAVAILABLE"),
     };
@@ -352,9 +1052,15 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         Ok(v) => v,
         Err(e) => return transport_error(&mut trace, native, 503, &e, proxy_configured),
     };
-    let streaming = body["stream"] == true;
-    let native_api_key = messages && !config::anthropic_bearer(&route.p);
-    let mut request = client.post(url).json(&body).header(
+
+    let messages = matches!(endpoint, EndpointKind::Messages);
+    let native_api_key = messages && !config::anthropic_bearer(&provider);
+    let req_method = match method.as_str() {
+        "GET" => reqwest::Method::GET,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => reqwest::Method::POST,
+    };
+    let mut request = client.request(req_method, url).header(
         if native_api_key {
             "x-api-key"
         } else {
@@ -366,6 +1072,26 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
             format!("Bearer {}", upstream_key.trim())
         },
     );
+    match forward_body {
+        ForwardBody::Json(v) => {
+            request = request.json(&v);
+        }
+        ForwardBody::Raw {
+            bytes,
+            content_type,
+        } => {
+            if !bytes.is_empty() {
+                if let Some(ct) = content_type {
+                    request = request.header("content-type", ct);
+                }
+                request = request.body(bytes);
+            } else if method == "POST"
+                && let Some(ct) = content_type
+            {
+                request = request.header("content-type", ct);
+            }
+        }
+    }
     if messages {
         let version = header(&h, "anthropic-version").unwrap_or("2023-06-01");
         if version != "2023-06-01" {
@@ -383,7 +1109,13 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
             }
             request = request.header("anthropic-beta", beta);
         }
+    } else if let Some(beta) = header(&h, "openai-beta") {
+        if !valid_openai_beta(beta) {
+            return recorded_error(&mut trace, native, 400, "INVALID_OPENAI_HEADERS");
+        }
+        request = request.header("openai-beta", beta);
     }
+
     if let Some(t) = &mut trace {
         t.stage("dispatch");
     }
@@ -415,6 +1147,22 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         }
         return upstream_error(native, s, &upstream);
     }
+
+    let upstream_status = response.status();
+    let fallback_ct = if streaming {
+        "text/event-stream; charset=utf-8"
+    } else {
+        "application/json; charset=utf-8"
+    };
+    let response_ct = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(fallback_ct)
+        .to_string();
+    if let Some(t) = &mut trace {
+        t.response_content_type(&response_ct);
+    }
     let request_id = trace
         .as_ref()
         .map(|t| t.record.id.clone())
@@ -444,16 +1192,9 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         if let Some(t)=&mut trace {t.finish(None);}
     };
     Response::builder()
-        .status(200)
+        .status(upstream_status)
         .header("x-loom-request-id", request_id)
-        .header(
-            "content-type",
-            if streaming {
-                "text/event-stream; charset=utf-8"
-            } else {
-                "application/json; charset=utf-8"
-            },
-        )
+        .header("content-type", response_ct)
         .header("cache-control", "no-store")
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(stream))
@@ -463,6 +1204,7 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::routing::post;
     use tower::ServiceExt;
     #[tokio::test]
     async fn transport_failure_keeps_502_protocol_and_only_records_safe_categories() {
@@ -869,5 +1611,572 @@ mod tests {
             .unwrap();
         let moz_ok_res = app.oneshot(moz_ok_req).await.unwrap();
         assert_eq!(moz_ok_res.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn openai_chat_completions_uses_max_completion_tokens_and_clamps_ceiling() {
+        let d = tempfile::tempdir().unwrap();
+        config::init(d.path()).unwrap();
+        let keyfile = d.path().join("openai.key");
+        config::write(&keyfile, b"OPENAI_FIXTURE").unwrap();
+        config::save(
+            &d.path().join("providers.json"),
+            &json!({
+                "providers": {
+                    "local-openai": {
+                        "prefix": "openai",
+                        "name": "OpenAI · 官方 API",
+                        "enabled": true,
+                        "baseURL": "https://api.openai.com/v1",
+                        "keyFile": keyfile,
+                        "models": [{"id": "gpt-5.4-mini", "maxTokens": 128}]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let upstream = Router::new()
+            .route(
+                "/ok",
+                post(|h: HeaderMap, Json(v): Json<Value>| async move {
+                    assert_eq!(header(&h, "authorization"), Some("Bearer OPENAI_FIXTURE"));
+                    assert_eq!(v["model"], "gpt-5.4-mini");
+                    assert_eq!(v["max_completion_tokens"], 128);
+                    assert!(v.get("max_tokens").is_none());
+                    assert!(v.get("store").is_none());
+                    Json(json!({
+                        "id": "chatcmpl_fixture",
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 2}
+                    }))
+                }),
+            )
+            .route(
+                "/quota429",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "error": {
+                                "type": "insufficient_quota",
+                                "code": "insufficient_quota",
+                                "message": "PRIVATE_OPENAI_QUOTA_PROSE"
+                            }
+                        })),
+                    )
+                }),
+            );
+        let bind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = bind.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(bind, upstream).await.unwrap() });
+        let token = std::fs::read_to_string(d.path().join("hub.key")).unwrap();
+
+        let app_ok = router(App {
+            telemetry: None,
+            upstream_override: Some(format!("http://{addr}/ok")),
+            dir: d.path().into(),
+            port: 4319,
+            permits: Arc::new(tokio::sync::Semaphore::new(8)),
+        });
+        let req_ok = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token.trim()))
+            .body(Body::from(
+                json!({
+                    "model": "openai/gpt-5.4-mini",
+                    "max_tokens": 512,
+                    "store": true,
+                    "messages": [{"role": "user", "content": "hi"}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res_ok = app_ok.oneshot(req_ok).await.unwrap();
+        assert_eq!(res_ok.status(), 200);
+
+        let app_429 = router(App {
+            telemetry: None,
+            upstream_override: Some(format!("http://{addr}/quota429")),
+            dir: d.path().into(),
+            port: 4319,
+            permits: Arc::new(tokio::sync::Semaphore::new(8)),
+        });
+        let req_429 = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token.trim()))
+            .body(Body::from(
+                json!({
+                    "model": "openai/gpt-5.4-mini",
+                    "messages": [{"role": "user", "content": "hi"}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res_429 = app_429.oneshot(req_429).await.unwrap();
+        assert_eq!(res_429.status(), 429);
+        let bytes = to_bytes(res_429.into_body(), 65536).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("UPSTREAM_429") && text.contains("insufficient_credit"));
+        assert!(!text.contains("PRIVATE_OPENAI_QUOTA_PROSE"));
+        assert!(!text.contains("OPENAI_FIXTURE"));
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn responses_endpoint_streams_passthrough_clamps_max_output_tokens_and_records_telemetry()
+    {
+        let d = tempfile::tempdir().unwrap();
+        config::init(d.path()).unwrap();
+        let keyfile = d.path().join("openai.key");
+        config::write(&keyfile, b"OPENAI_RESP_FIXTURE").unwrap();
+        config::save(
+            &d.path().join("providers.json"),
+            &json!({
+                "providers": {
+                    "local-openai": {
+                        "prefix": "openai",
+                        "name": "OpenAI · 官方 API",
+                        "enabled": true,
+                        "baseURL": "https://api.openai.com/v1",
+                        "keyFile": keyfile,
+                        "models": [{"id": "gpt-5.4-mini", "maxTokens": 256}]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let wire = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_fixture_1\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":9,\"output_tokens_details\":{\"reasoning_tokens\":3}}}}\n\n"
+        );
+        let upstream = Router::new().route(
+            "/",
+            post(move |h: HeaderMap, Json(v): Json<Value>| async move {
+                assert_eq!(
+                    header(&h, "authorization"),
+                    Some("Bearer OPENAI_RESP_FIXTURE")
+                );
+                assert_eq!(v["model"], "gpt-5.4-mini");
+                assert_eq!(v["max_output_tokens"], 256);
+                assert_eq!(v["store"], false);
+                let parts = wire
+                    .as_bytes()
+                    .chunks(7)
+                    .map(|c| Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(c)))
+                    .collect::<Vec<_>>();
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(futures_util::stream::iter(parts)))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let store = Store::open(d.path()).unwrap();
+        let app = router(App {
+            telemetry: Some(store.clone()),
+            upstream_override: Some(format!("http://{addr}/")),
+            dir: d.path().into(),
+            port: 4319,
+            permits: Arc::new(tokio::sync::Semaphore::new(8)),
+        });
+        let key = std::fs::read_to_string(d.path().join("hub.key")).unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", key.trim()))
+            .body(Body::from(
+                json!({
+                    "model": "openai/gpt-5.4-mini",
+                    "input": "say hello",
+                    "max_output_tokens": 1000,
+                    "store": false,
+                    "stream": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let id = response.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&bytes[..], wire.as_bytes());
+        let saved = store.request(&id).unwrap();
+        assert_eq!(saved["status"], "success");
+        assert_eq!(saved["protocol"], "openai-responses");
+        assert_eq!(saved["response_id"], "resp_fixture_1");
+        assert_eq!(saved["usage"]["input"], 50);
+        assert_eq!(saved["usage"]["output"], 9);
+        assert_eq!(saved["usage"]["cache_read"], 20);
+        assert_eq!(saved["usage"]["reasoning"], 3);
+        assert!(saved["ttft_ms"].is_number());
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("OPENAI_RESP_FIXTURE")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn full_openai_endpoints_route_rewrite_redact_and_reject_traversal() {
+        let d = tempfile::tempdir().unwrap();
+        config::init(d.path()).unwrap();
+        let keyfile = d.path().join("openai.key");
+        config::write(&keyfile, b"OPENAI_ALL_FIXTURE").unwrap();
+        config::save(
+            &d.path().join("providers.json"),
+            &json!({
+                "providers": {
+                    "local-openai": {
+                        "prefix": "openai",
+                        "name": "OpenAI · 官方 API",
+                        "enabled": true,
+                        "baseURL": "https://api.openai.com/v1",
+                        "keyFile": keyfile,
+                        "models": [
+                            {"id": "gpt-5.4-mini", "maxTokens": 256},
+                            {"id": "disabled-model", "enabled": false}
+                        ]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let audio_bytes: Vec<u8> = vec![0x49, 0x44, 0x33, 0x03, 0x00, 0xFF, 0xFE, 0x01];
+        let audio_for_server = audio_bytes.clone();
+        let image_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xAA];
+        let image_for_server = image_bytes.clone();
+
+        let upstream = Router::new()
+            .route(
+                "/embeddings",
+                post(|h: HeaderMap, Json(v): Json<Value>| async move {
+                    assert_eq!(header(&h, "authorization"), Some("Bearer OPENAI_ALL_FIXTURE"));
+                    assert_eq!(v["model"], "text-embedding-3-small");
+                    Json(json!({
+                        "object": "list",
+                        "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
+                        "usage": {"prompt_tokens": 3, "total_tokens": 3}
+                    }))
+                }),
+            )
+            .route(
+                "/speech",
+                post(move |Json(v): Json<Value>| {
+                    let bytes = audio_for_server.clone();
+                    async move {
+                        assert_eq!(v["model"], "gpt-4o-mini-tts");
+                        Response::builder()
+                            .header("content-type", "audio/mpeg")
+                            .body(Body::from(bytes))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/multipart",
+                post(move |req: Request| {
+                    let expected_img = image_for_server.clone();
+                    async move {
+                        let raw = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                        let text = String::from_utf8_lossy(&raw);
+                        assert!(!text.contains("openai/"));
+                        if text.contains("gpt-image-2") {
+                            assert!(raw.windows(expected_img.len()).any(|w| w == expected_img.as_slice()));
+                            Json(json!({"data": [{"b64_json": "AAAA"}]}))
+                        } else {
+                            assert!(text.contains("gpt-4o-mini-transcribe"));
+                            Json(json!({"text": "ok"}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/client_secrets",
+                post(|Json(v): Json<Value>| async move {
+                    assert_eq!(v["session"]["model"], "gpt-realtime-2.1-mini");
+                    Json(json!({
+                        "value": "ek_live_secret_token_1234567890",
+                        "expires_at": 1800000000
+                    }))
+                }),
+            )
+            .route(
+                "/files",
+                get(|req: Request| async move {
+                    assert_eq!(req.uri().query(), Some("purpose=batch"));
+                    Json(json!({"object": "list", "data": []}))
+                }),
+            )
+            .route(
+                "/pchat",
+                post(|Json(v): Json<Value>| async move {
+                    assert_eq!(v["model"], "gpt-5.4-mini");
+                    assert_eq!(v["max_completion_tokens"], 256);
+                    assert!(v.get("max_tokens").is_none());
+                    Json(json!({"id": "chatcmpl_p", "choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 1}}))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let store = Store::open(d.path()).unwrap();
+        let hub_key = std::fs::read_to_string(d.path().join("hub.key"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let make_app = |ovr: Option<String>| {
+            router(App {
+                telemetry: Some(store.clone()),
+                upstream_override: ovr,
+                dir: d.path().into(),
+                port: 4319,
+                permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            })
+        };
+
+        // 1. Embeddings
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/embeddings")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "openai/text-embedding-3-small", "input": "hello"}).to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/embeddings")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let eid = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = to_bytes(res.into_body(), 65536).await.unwrap();
+        let esaved = store.request(&eid).unwrap();
+        assert_eq!(esaved["status"], "success");
+        assert_eq!(esaved["usage"]["input"], 3);
+
+        // 2. Binary audio/speech
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "openai/gpt-4o-mini-tts", "voice": "alloy", "input": "hi"})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/speech")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-type"], "audio/mpeg");
+        let sid = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body_bytes = to_bytes(res.into_body(), 65536).await.unwrap();
+        assert_eq!(&body_bytes[..], &audio_bytes[..]);
+        let ssaved = store.request(&sid).unwrap();
+        assert_eq!(ssaved["status"], "success");
+        assert_eq!(ssaved["parse_errors"], 0);
+        assert_eq!(ssaved["response"]["content_type"], "audio/mpeg");
+        assert_eq!(ssaved["response"]["bytes"], audio_bytes.len());
+
+        // 3. Multipart audio/transcriptions & images/edits
+        let boundary = "----LoomTestBoundary";
+        let mut mp_audio = Vec::new();
+        mp_audio.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nopenai/gpt-4o-mini-transcribe\r\n").as_bytes());
+        mp_audio.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+        mp_audio.extend_from_slice(&audio_bytes);
+        mp_audio.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/transcriptions")
+            .header("host", "127.0.0.1:4319")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(mp_audio))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/multipart")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        let mut mp_img = Vec::new();
+        mp_img.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nopenai/gpt-image-2\r\n").as_bytes());
+        mp_img.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        mp_img.extend_from_slice(&image_bytes);
+        mp_img.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/images/edits")
+            .header("host", "127.0.0.1:4319")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(mp_img))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/multipart")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        // 4. Realtime client_secrets nested session.model + ek_ redaction
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/realtime/client_secrets")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"session": {"type": "realtime", "model": "openai/gpt-realtime-2.1-mini"}})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/client_secrets")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let cid = res.headers()["x-loom-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body_txt =
+            String::from_utf8(to_bytes(res.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        assert!(body_txt.contains("ek_live_secret_token_1234567890"));
+        let csaved = store.request(&cid).unwrap();
+        assert!(
+            !csaved
+                .to_string()
+                .contains("ek_live_secret_token_1234567890")
+        );
+
+        // 5. Resource proxy: /v1/files without x-loom-provider -> 400 PROVIDER_REQUIRED; /p/openai/v1/files?purpose=batch -> 200
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/files")
+            .header("host", "127.0.0.1:4319")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = make_app(None).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), 400);
+        let v: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "PROVIDER_REQUIRED");
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/p/openai/v1/files?purpose=batch")
+            .header("host", "127.0.0.1:4319")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/files")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/files?purpose=batch")
+            .header("host", "127.0.0.1:4319")
+            .header("x-loom-provider", "openai")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/files")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        // 6. Path traversal rejection
+        for bad in ["/p/openai/v1/../secrets", "/v1/files/%2e%2e/keys"] {
+            let req = Request::builder()
+                .method("GET")
+                .uri(bad)
+                .header("host", "127.0.0.1:4319")
+                .header("authorization", format!("Bearer {hub_key}"))
+                .body(Body::empty())
+                .unwrap();
+            let res = make_app(None).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), 400);
+        }
+
+        // 7. Provider-scoped /p/openai/v1/chat/completions with unprefixed model & disabled rejection
+        let req = Request::builder()
+            .method("POST")
+            .uri("/p/openai/v1/chat/completions")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "gpt-5.4-mini", "max_tokens": 999, "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/pchat")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/p/openai/v1/chat/completions")
+            .header("host", "127.0.0.1:4319")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .body(Body::from(
+                json!({"model": "disabled-model", "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = make_app(Some(format!("http://{addr}/pchat")))
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+        let v: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "MODEL_DISABLED");
+
+        server.abort();
     }
 }

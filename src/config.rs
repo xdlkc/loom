@@ -188,6 +188,43 @@ pub fn provider_prefix<'a>(pid: &'a str, p: &'a Value) -> &'a str {
         .as_str()
         .unwrap_or_else(|| short.strip_suffix("-plan").unwrap_or(short))
 }
+pub fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || "?#".contains(c))
+}
+pub fn find_provider(r: &Value, prefix: &str) -> Result<Option<(String, Value)>> {
+    let providers = r["providers"].as_object().ok_or("providers required")?;
+    let mut matched: Option<(String, Value)> = None;
+    for (pid, p) in providers {
+        if p["enabled"] != true || provider_prefix(pid, p) != prefix {
+            continue;
+        }
+        if matched.is_some() {
+            return Err("ambiguous provider prefix".into());
+        }
+        endpoint(p["baseURL"].as_str().ok_or("baseURL required")?)?;
+        if p["keyFile"].as_str().is_none() {
+            return Err("keyFile required".into());
+        }
+        matched = Some((pid.clone(), p.clone()));
+    }
+    Ok(matched)
+}
+pub fn model_disabled(p: &Value, upstream_model: &str) -> bool {
+    p["models"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|m| m["id"].as_str() == Some(upstream_model) && m["enabled"] == false)
+    })
+}
+pub fn find_provider_model(p: &Value, upstream_model: &str) -> Result<Option<Value>> {
+    if model_disabled(p, upstream_model) {
+        return Ok(None);
+    }
+    let mut models = p["models"].as_array().cloned().unwrap_or_default();
+    crate::bundled::supplement(p, &mut models)?;
+    Ok(models
+        .into_iter()
+        .find(|m| m["id"].as_str() == Some(upstream_model) && m["enabled"] != false))
+}
 pub fn catalog(r: &Value) -> Result<Vec<Model>> {
     let mut out = vec![];
     let mut seen = std::collections::HashSet::new();
@@ -237,6 +274,21 @@ fn quote(p: &Path) -> String {
 }
 // Clients only see loopback, so their URL-based vendor detection cannot work.
 // Use the actual upstream host, never a user-chosen route prefix or model name.
+pub fn direct_openai(p: &Value) -> bool {
+    p["baseURL"]
+        .as_str()
+        .and_then(|s| reqwest::Url::parse(s).ok())
+        .is_some_and(|u| u.host_str() == Some("api.openai.com"))
+}
+pub fn uses_max_completion_tokens(p: &Value, m: &Value) -> bool {
+    if let Some(field) = m["compat"]["maxTokensField"].as_str() {
+        return field == "max_completion_tokens";
+    }
+    if let Some(field) = p["piCompat"]["maxTokensField"].as_str() {
+        return field == "max_completion_tokens";
+    }
+    direct_openai(p)
+}
 fn direct_deepseek(m: &Model) -> bool {
     m.m["reasoning"] == true
         && m.p["baseURL"]
@@ -249,6 +301,19 @@ fn pi_model(m: &Model, label: String) -> Value {
     v["id"] = json!(m.id);
     v["name"] = json!(label);
     let mut compat = json!({"supportsStore":false,"supportsDeveloperRole":false,"supportsStrictMode":false,"maxTokensField":"max_tokens","requiresReasoningContentOnAssistantMessages":true});
+    if direct_openai(&m.p) {
+        compat["maxTokensField"] = json!("max_completion_tokens");
+        compat["supportsDeveloperRole"] = json!(true);
+        compat["requiresReasoningContentOnAssistantMessages"] = json!(false);
+        if m.m["reasoning"] == true {
+            compat["supportsReasoningEffort"] = json!(true);
+            let mut levels = json!({"minimal":"low","low":"low","medium":"medium","high":"high","xhigh":"high","max":"high"});
+            if let Some(custom) = m.m["thinkingLevelMap"].as_object() {
+                levels.as_object_mut().unwrap().extend(custom.clone());
+            }
+            v["thinkingLevelMap"] = levels;
+        }
+    }
     if direct_deepseek(m) {
         compat["thinkingFormat"] = json!("deepseek");
         compat["supportsReasoningEffort"] = json!(true);
@@ -630,5 +695,199 @@ mod tests {
         assert!(!has_comments(r#"{"a":"escaped \" quote"}"#));
         assert!(has_comments("{\n// line\n}"));
         assert!(has_comments("{/* block */}"));
+    }
+    #[test]
+    fn openai_host_detection_compat_overrides_and_client_sync() {
+        assert!(direct_openai(
+            &json!({"baseURL":"https://api.openai.com/v1"})
+        ));
+        assert!(!direct_openai(
+            &json!({"prefix":"openai","baseURL":"https://proxy.invalid/v1"})
+        ));
+
+        let reasoning_m = Model {
+            id: "openai/gpt-5.4-mini".into(),
+            p: json!({"baseURL":"https://api.openai.com/v1"}),
+            m: json!({"id":"gpt-5.4-mini","reasoning":true}),
+        };
+        let pi_reasoning = pi_model(&reasoning_m, "hub/GPT 5.4 Mini · openai".into());
+        assert_eq!(
+            pi_reasoning["compat"]["maxTokensField"],
+            "max_completion_tokens"
+        );
+        assert_eq!(pi_reasoning["compat"]["supportsDeveloperRole"], true);
+        assert_eq!(
+            pi_reasoning["compat"]["requiresReasoningContentOnAssistantMessages"],
+            false
+        );
+        assert_eq!(pi_reasoning["compat"]["supportsReasoningEffort"], true);
+        assert_eq!(pi_reasoning["thinkingLevelMap"]["minimal"], "low");
+        assert_eq!(pi_reasoning["thinkingLevelMap"]["medium"], "medium");
+        assert_eq!(pi_reasoning["thinkingLevelMap"]["max"], "high");
+
+        let plain_m = Model {
+            id: "openai/gpt-4.1-mini".into(),
+            p: json!({"baseURL":"https://api.openai.com/v1"}),
+            m: json!({"id":"gpt-4.1-mini","reasoning":false}),
+        };
+        let pi_plain = pi_model(&plain_m, "hub/GPT 4.1 Mini · openai".into());
+        assert_eq!(
+            pi_plain["compat"]["maxTokensField"],
+            "max_completion_tokens"
+        );
+        assert_eq!(pi_plain["compat"]["supportsDeveloperRole"], true);
+        assert_eq!(
+            pi_plain["compat"]["requiresReasoningContentOnAssistantMessages"],
+            false
+        );
+        assert!(pi_plain["compat"].get("supportsReasoningEffort").is_none());
+        assert!(pi_plain.get("thinkingLevelMap").is_none());
+
+        // Explicit piCompat / compat overrides still win.
+        let override_m = Model {
+            id: "openai/custom".into(),
+            p: json!({"baseURL":"https://api.openai.com/v1","piCompat":{"maxTokensField":"max_tokens","supportsDeveloperRole":false}}),
+            m: json!({"id":"custom","reasoning":true,"compat":{"maxTokensField":"max_completion_tokens"}}),
+        };
+        let pi_override = pi_model(&override_m, "fixture".into());
+        assert_eq!(
+            pi_override["compat"]["maxTokensField"],
+            "max_completion_tokens"
+        );
+        assert_eq!(pi_override["compat"]["supportsDeveloperRole"], false);
+        assert!(uses_max_completion_tokens(&override_m.p, &override_m.m));
+        assert!(!uses_max_completion_tokens(
+            &json!({"baseURL":"https://api.openai.com/v1","piCompat":{"maxTokensField":"max_tokens"}}),
+            &json!({"id":"legacy"})
+        ));
+
+        // Sync includes OpenAI in pi/opencode2 while excluding it from Anthropic-only Claude Code picker.
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("data");
+        let h = t.path().join("home");
+        init(&d).unwrap();
+        let kp = d.join("keys/openai.key");
+        write(&kp, b"OPENAI_FIXTURE").unwrap();
+        let ds_kp = d.join("keys/ds.key");
+        write(&ds_kp, b"DS_FIXTURE").unwrap();
+        save(
+            &d.join("providers.json"),
+            &json!({
+                "proxy": "",
+                "providers": {
+                    "local-openai": {
+                        "prefix": "openai",
+                        "name": "OpenAI · 官方 API",
+                        "baseURL": "https://api.openai.com/v1",
+                        "enabled": true,
+                        "keyFile": kp,
+                        "models": [{"id": "gpt-5.4-mini", "name": "GPT-5.4 Mini", "reasoning": true}]
+                    },
+                    "local-deepseek": {
+                        "prefix": "deepseek",
+                        "name": "DeepSeek",
+                        "baseURL": "https://api.deepseek.com",
+                        "enabled": true,
+                        "keyFile": ds_kp,
+                        "models": [{"id": "deepseek-flash", "name": "DeepSeek Flash", "reasoning": true}]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        save(&h.join(".claude/settings.json"), &json!({"theme": "dark"})).unwrap();
+        sync(&d, &h).unwrap();
+
+        let pi = read(&h.join(".pi/agent/models.json")).unwrap();
+        let oc = read(&h.join(".config/opencode/opencode.json")).unwrap();
+        let cc = read(&h.join(".claude/settings.json")).unwrap();
+        assert!(
+            pi["providers"]["hub"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "openai/gpt-5.4-mini")
+        );
+        assert!(
+            oc["providers"]["hub"]["models"]
+                .get("openai/gpt-5.4-mini")
+                .is_some()
+        );
+        let cc_options = cc["modelPicker"]["options"].as_array().unwrap();
+        assert!(
+            cc_options
+                .iter()
+                .any(|o| o["model"] == "deepseek/deepseek-flash")
+        );
+        assert!(!cc_options.iter().any(|o| {
+            o["model"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("openai/"))
+        }));
+    }
+    #[test]
+    fn provider_and_model_lookup_helpers_respect_enabled_and_ambiguous_prefixes() {
+        let r = json!({
+            "providers": {
+                "local-openai": {
+                    "prefix": "openai",
+                    "enabled": true,
+                    "baseURL": "https://api.openai.com/v1",
+                    "keyFile": "openai.key",
+                    "models": [
+                        {"id": "gpt-5.4-mini", "maxTokens": 128000},
+                        {"id": "gpt-4.1", "enabled": false}
+                    ]
+                },
+                "disabled-provider": {
+                    "prefix": "off",
+                    "enabled": false,
+                    "baseURL": "https://example.invalid/v1",
+                    "keyFile": "off.key",
+                    "models": []
+                },
+                "dup-a": {
+                    "prefix": "dup",
+                    "enabled": true,
+                    "baseURL": "https://a.invalid/v1",
+                    "keyFile": "a.key",
+                    "models": []
+                },
+                "dup-b": {
+                    "prefix": "dup",
+                    "enabled": true,
+                    "baseURL": "https://b.invalid/v1",
+                    "keyFile": "b.key",
+                    "models": []
+                }
+            }
+        });
+        let (pid, p) = find_provider(&r, "openai").unwrap().unwrap();
+        assert_eq!(pid, "local-openai");
+        assert!(find_provider(&r, "off").unwrap().is_none());
+        assert!(find_provider(&r, "missing").unwrap().is_none());
+        assert!(find_provider(&r, "dup").is_err());
+
+        assert!(model_disabled(&p, "gpt-4.1"));
+        assert!(!model_disabled(&p, "gpt-5.4-mini"));
+        assert!(!model_disabled(&p, "text-embedding-3-small"));
+
+        assert_eq!(
+            find_provider_model(&p, "gpt-5.4-mini").unwrap().unwrap()["maxTokens"],
+            128000
+        );
+        assert!(find_provider_model(&p, "gpt-6.2-sol").unwrap().is_some());
+        assert!(find_provider_model(&p, "gpt-4.1").unwrap().is_none());
+        assert!(
+            find_provider_model(&p, "text-embedding-3-small")
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(valid_model_id("gpt-image-2"));
+        assert!(!valid_model_id(""));
+        assert!(!valid_model_id("bad model"));
+        assert!(!valid_model_id("bad?model"));
+        assert!(!valid_model_id("bad#model"));
     }
 }

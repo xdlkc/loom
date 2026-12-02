@@ -73,7 +73,7 @@ pub fn configure(d: &Path, requested: &[String], custom: bool) -> Result<()> {
         None
     } else {
         let chosen = selection(&requested.join(",")).map_err(|_| {
-            eprintln!("供应商可选：zenmux / glm / minimax / deepseek / kimi / longcat；其他供应商用 loom add --custom。");
+            eprintln!("供应商可选：zenmux / glm / minimax / deepseek / kimi / longcat / openai；其他供应商用 loom add --custom。");
             "unknown provider"
         })?;
         Some(chosen)
@@ -374,7 +374,7 @@ pub async fn interactive_menu(d: &Path) -> Result<()> {
 
         println!("\n请选择操作：");
         println!(
-            "  1. 配置 / 更新预设模型厂商 Key（ZenMux / GLM / MiniMax / DeepSeek / Kimi / LongCat）"
+            "  1. 配置 / 更新预设模型厂商 Key（ZenMux / GLM / MiniMax / DeepSeek / Kimi / LongCat / OpenAI）"
         );
         println!("  2. 添加自定义 HTTPS 兼容厂商");
         println!("  3. 运行环境诊断与真实连通性测试 (doctor --ping)");
@@ -478,7 +478,8 @@ mod tests {
         assert_eq!(selection("kimi，DeepSeek").unwrap(), vec![4, 3]);
         assert!(selection("0").unwrap().is_empty());
         assert_eq!(selection("LongCat").unwrap(), vec![5]);
-        for bad in ["7", "1,unknown", "0,1", ","] {
+        assert_eq!(selection("OpenAI").unwrap(), vec![6]);
+        for bad in ["8", "1,unknown", "0,1", ","] {
             assert!(selection(bad).is_err());
         }
     }
@@ -494,7 +495,7 @@ mod tests {
         .unwrap();
         let mut io = Script::new(
             &[""],
-            &["ZENMUX_FIXTURE", "", "", "DEEPSEEK_FIXTURE", "", ""],
+            &["ZENMUX_FIXTURE", "", "", "DEEPSEEK_FIXTURE", "", "", ""],
         );
         wizard(&d, &h, None, false, &mut io).unwrap();
         assert!(io.lines.is_empty() && io.keys.is_empty());
@@ -542,6 +543,7 @@ mod tests {
                 "FIXTURE_D",
                 "FIXTURE_E",
                 "FIXTURE_F",
+                "FIXTURE_G",
             ],
         );
         wizard(
@@ -554,9 +556,13 @@ mod tests {
         .unwrap();
         let r = config::read(&t.path().join("providers.json")).unwrap();
         let catalog = config::catalog(&r).unwrap();
-        assert_eq!(catalog.len(), 28);
+        assert_eq!(catalog.len(), 36);
         for m in catalog {
-            assert!(config::anthropic(&m.p).unwrap().is_some());
+            if m.id.starts_with("openai/") {
+                assert!(config::anthropic(&m.p).unwrap().is_none());
+            } else {
+                assert!(config::anthropic(&m.p).unwrap().is_some());
+            }
         }
         assert_eq!(
             r["providers"]["local-glm"]["baseURL"],
@@ -565,6 +571,10 @@ mod tests {
         assert_eq!(
             r["providers"]["local-longcat"]["models"][0]["id"],
             "LongCat-2.5"
+        );
+        assert_eq!(
+            r["providers"]["local-openai"]["baseURL"],
+            "https://api.openai.com/v1"
         );
         assert_eq!(
             config::anthropic(&r["providers"]["local-longcat"])
@@ -619,7 +629,7 @@ mod tests {
     fn no_key_means_no_provider_or_client_configuration() {
         let t = tempfile::tempdir().unwrap();
         let h = t.path().join("home");
-        let mut io = Script::new(&[""], &["", "", "", "", "", ""]);
+        let mut io = Script::new(&[""], &["", "", "", "", "", "", ""]);
         wizard(t.path(), &h, None, false, &mut io).unwrap();
         assert!(needs_setup(t.path()).unwrap());
         assert!(!h.exists());
@@ -628,7 +638,7 @@ mod tests {
     #[test]
     fn invalid_input_retries_without_saving_or_printing_it() {
         let t = tempfile::tempdir().unwrap();
-        let mut io = Script::new(&["7", "4"], &["BAD FIXTURE", "VALID_FIXTURE"]);
+        let mut io = Script::new(&["8", "4"], &["BAD FIXTURE", "VALID_FIXTURE"]);
         wizard(t.path(), &t.path().join("home"), None, false, &mut io).unwrap();
         assert_eq!(
             std::fs::read(t.path().join("keys/local-deepseek.key")).unwrap(),

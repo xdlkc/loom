@@ -653,12 +653,23 @@ function renderConfiguredProviderCard(p) {
     }
   });
 
+  const sdkUrlRow = p.provider_base_url
+    ? add(
+        el('div', 'vendor-meta'),
+        el('span', 'small-note mono', `本机 SDK 通道: ${p.provider_base_url}`),
+        btn('复制通道地址', 'btn btn-sm', () =>
+          copyText(p.provider_base_url, `已复制 ${p.provider_base_url}`),
+        ),
+      )
+    : null;
+
   const head = add(
     el('div', 'provider-card-head'),
     add(
       el('div'),
       el('h3', 'vendor-title', p.name),
       el('div', 'small-note mono', p.base_url),
+      sdkUrlRow,
       badges,
     ),
     add(el('div', 'provider-actions'), modelSelect, testBtn, toggleBtn, editBtn, delBtn),

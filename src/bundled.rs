@@ -2,10 +2,11 @@
 use crate::config::Result;
 use serde_json::Value;
 
-const CATALOGS: [&str; 3] = [
+const CATALOGS: [&str; 4] = [
     include_str!("../catalog/zenmux.json"),
     include_str!("../catalog/glm.json"),
     include_str!("../catalog/kimi.json"),
+    include_str!("../catalog/openai.json"),
 ];
 
 pub fn models_for_base(base: &str) -> Result<Vec<Value>> {
@@ -169,6 +170,48 @@ mod tests {
             "kimi/kimi-for-coding-highspeed",
         ] {
             assert!(kimi_models.contains(&expected), "missing {expected}");
+        }
+    }
+    #[test]
+    fn supplements_openai_with_local_overrides_and_no_native_anthropic_route() {
+        let r = json!({
+            "providers": {
+                "local-openai": {
+                    "enabled": true,
+                    "baseURL": "https://api.openai.com/v1",
+                    "keyFile": "FIXTURE_OPENAI_KEY",
+                    "models": [
+                        {"id": "gpt-5.4-mini", "name": "Local GPT-5.4 Mini"},
+                        {"id": "gpt-4.1", "enabled": false}
+                    ]
+                }
+            }
+        });
+        let models = config::catalog(&r).unwrap();
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), 7);
+        assert!(!ids.contains(&"openai/gpt-4.1"));
+        for expected in [
+            "openai/gpt-5.4-mini",
+            "openai/gpt-5.4-nano",
+            "openai/gpt-5.4",
+            "openai/gpt-6-luna",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.2-astra",
+            "openai/gpt-4.1-mini",
+        ] {
+            assert!(ids.contains(&expected), "missing {expected}");
+        }
+        assert_eq!(
+            models
+                .iter()
+                .find(|m| m.id == "openai/gpt-5.4-mini")
+                .unwrap()
+                .m["name"],
+            "Local GPT-5.4 Mini"
+        );
+        for m in models {
+            assert!(config::anthropic(&m.p).unwrap().is_none());
         }
     }
 }

@@ -30,6 +30,10 @@ try {
     prefix: "longcat", enabled: true, baseURL: "https://api.longcat.chat/openai/v1", keyFile: join(data, "unused-longcat.key"),
     piCompat: {thinkingFormat: "deepseek", supportsReasoningEffort: false},
     models: [{id: "LongCat-2.5", reasoning: true, input: ["text"], maxTokens: 128, contextWindow: 8192, cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}}],
+  }, openai: {
+    prefix: "openai", enabled: true, baseURL: "https://api.openai.com/v1", keyFile: join(data, "unused-openai.key"),
+    includeBundledModels: false,
+    models: [{id: "gpt-5.4-mini", reasoning: true, input: ["text", "image"], maxTokens: 128, contextWindow: 400000, cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}}],
   } } }));
   execFileSync(resolve(binary), ["sync"], { env: { ...process.env, HOME: root, MODEL_HUB_DATA_DIR: data }, stdio: "pipe" });
   const pi = JSON.parse(await readFile(join(root, ".pi/agent/models.json"), "utf8"));
@@ -42,12 +46,20 @@ try {
       assert.equal(result.stopReason, "stop", result.errorMessage);
       const body = captured.at(-1);
       assert.equal(body.model, entry.id);
-      assert.equal(body.thinking?.type, level === "off" ? "disabled" : "enabled");
-      assert.equal(body.reasoning_effort ?? null, entry.id.startsWith("longcat/") ? null : effort);
+      if (entry.id.startsWith("openai/")) {
+        const expectedEffort = { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "high", max: "high" }[level];
+        assert.equal(body.thinking, undefined);
+        assert.equal(body.max_completion_tokens, 16);
+        assert.equal(body.max_tokens, undefined);
+        assert.equal(body.reasoning_effort ?? null, expectedEffort);
+      } else {
+        assert.equal(body.thinking?.type, level === "off" ? "disabled" : "enabled");
+        assert.equal(body.reasoning_effort ?? null, entry.id.startsWith("longcat/") ? null : effort);
+      }
     }
   }
-  assert.equal(captured.length, 21);
-  console.log("PASS: real pi SDK sent 21 loopback requests; DeepSeek effort mapping and LongCat thinking toggles agree.");
+  assert.equal(captured.length, 28);
+  console.log("PASS: real pi SDK sent 28 loopback requests; DeepSeek, LongCat, and OpenAI compat controls agree.");
 } finally {
   await new Promise(resolve => server.close(resolve));
   await rm(root, { recursive: true, force: true });

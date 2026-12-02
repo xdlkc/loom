@@ -70,6 +70,7 @@ loom add                       # 交互选择（默认全选）
 loom add zenmux deepseek        # 仅询问指定供应商的 Key
 loom add kimi                  # 已有供应商输入新 Key 更换（回车保留原 Key）
 loom add longcat               # 美团 LongCat，隐藏输入开放平台 Key
+loom add openai                # OpenAI 官方 API，隐藏输入开放平台 Key
 loom add --custom              # 手动配置列表外的 HTTPS OpenAI/Anthropic 供应商
 ```
 
@@ -81,12 +82,13 @@ loom add --custom              # 手动配置列表外的 HTTPS OpenAI/Anthropic
 | 4 | `deepseek` | DeepSeek API 钱包 | 开放平台 API Key | `deepseek-flash`、`deepseek-v4-pro` |
 | 5 | `kimi` | Kimi Code 国内订阅 | Kimi Code API Key（非 Moonshot 开放平台 Key） | `k3.1-pro`、`k3.1-pro-highspeed`、`k3`、`k3-256k`、`kimi-for-coding`、`kimi-for-coding-highspeed` |
 | 6 | `longcat` | LongCat 美团开放平台 | LongCat API Key（非网页登录令牌） | `LongCat-2.5` |
+| 7 | `openai` | OpenAI 官方 API | Platform API Key（`sk-...`，与 ChatGPT 网页订阅分开计费） | `gpt-5.4-mini`、`gpt-5.4`、`gpt-6.2-sol` + 公共目录 `gpt-5.4-nano`、`gpt-6-luna`、`gpt-6.2-astra`、`gpt-4.1-mini`、`gpt-4.1` |
 
-预设接入信息参考：[ZenMux](https://zenmux.ai/docs/guide/quickstart.html)、[GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/quick-start)、[MiniMax](https://platform.minimax.cn/docs/m-plan/quickstart)、[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing-details-cny/)、[Kimi Code](https://www.kimi.com/code/docs/)、[LongCat](https://longcat.chat/platform/docs/zh/)。除公共目录另有声明外，默认初始值为 `128000` 上下文窗口与 `8192` 最大输出。
+预设接入信息参考：[ZenMux](https://zenmux.ai/docs/guide/quickstart.html)、[GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/quick-start)、[MiniMax](https://platform.minimax.cn/docs/m-plan/quickstart)、[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing-details-cny/)、[Kimi Code](https://www.kimi.com/code/docs/)、[LongCat](https://longcat.chat/platform/docs/zh/)、[OpenAI](https://platform.openai.com/docs/quickstart)。除公共目录另有声明外，默认初始值为 `128000` 上下文窗口与 `8192` 最大输出。
 
 ### 多台机器的公共模型目录
 
-Loom 在编译期嵌入 [catalog/zenmux.json](catalog/zenmux.json)、[catalog/glm.json](catalog/glm.json) 与 [catalog/kimi.json](catalog/kimi.json)：
+Loom 在编译期嵌入 [catalog/zenmux.json](catalog/zenmux.json)、[catalog/glm.json](catalog/glm.json)、[catalog/kimi.json](catalog/kimi.json) 与 [catalog/openai.json](catalog/openai.json)：
 
 - 本机已配置对应官方 `baseURL` 的供应商会在运行时自动补充缺失模型，不会改写私有 `providers.json` 或密钥文件；未配置对应供应商的机器不会凭空创建 provider。
 - 本机 `models` 中同 ID 条目始终优先（保留自定义名称、上下文/输出上限与 `"enabled": false` 停用项）。
@@ -96,18 +98,23 @@ Loom 在编译期嵌入 [catalog/zenmux.json](catalog/zenmux.json)、[catalog/gl
 
 ## OpenAI 与 Anthropic 网关 API
 
-- **OpenAI Base URL**：`http://127.0.0.1:4319/v1`（`POST /v1/chat/completions`）
+- **统一 OpenAI Base URL**：`http://127.0.0.1:4319/v1`
+  - **按模型自动路由的 JSON / SSE 端点**（通过 `<prefix>/<model>` 或搭配 `x-loom-provider: <prefix>` 请求头路由）：`POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/responses/input_tokens`、`POST /v1/responses/compact`、`POST /v1/completions`、`POST /v1/embeddings`、`POST /v1/images/generations`、`POST /v1/audio/speech`、`POST /v1/moderations`、`POST /v1/realtime/sessions`、`POST /v1/realtime/client_secrets`、`POST /v1/realtime/transcription_sessions`
+  - **Multipart 表单上传端点**（仅重写 `model` 字段前缀，二进制文件字节原样透传）：`POST /v1/audio/transcriptions`、`POST /v1/audio/translations`、`POST /v1/images/edits`、`POST /v1/images/variations`
+  - **Realtime 实时 WebSocket**：`GET ws://127.0.0.1:4319/v1/realtime?model=<prefix>/<model>`（支持 `Authorization: Bearer <hub-key>` 或 `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`）
+  - **有状态资源与生命周期端点**（在 `/v1/*` 下需显式携带 `x-loom-provider: <prefix>` 请求头，或直接使用下方分供应商通道）：`/v1/files*`、`/v1/batches*`、`/v1/vector_stores*`、`/v1/fine_tuning/*`、`/v1/uploads*`、`/v1/containers*`、`/v1/responses/{id}*`、`POST /v1/realtime/calls`、`GET /v1/models/{id}`
+- **分供应商专用 Base URL**：`http://127.0.0.1:4319/p/<prefix>/v1`（例如 `http://127.0.0.1:4319/p/openai/v1`）——支持上述全部端点（含 `GET /models` 以及 `files`、`batches`、`vector_stores`、`fine_tuning`、`uploads`、`containers`、`responses/{id}` 与 WebSocket `realtime`），可直接配合官方 SDK 与原始模型名使用，同时严格隔离各通道计费。
 - **Anthropic Base URL**：`http://127.0.0.1:4319`（`POST /v1/messages`）
-- **模型目录**：`GET /v1/models`（携带 `anthropic-version` 或 `x-api-key` 等 Anthropic 请求头时返回原生列表格式，否则返回 OpenAI 列表格式）
+- **模型目录**：`GET /v1/models`（携带 `anthropic-version` 或 `x-api-key` 等 Anthropic 请求头时返回原生列表格式，否则返回 OpenAI 列表格式；`GET /p/<prefix>/v1/models` 直接代理上游供应商的 `/models` 列表）
 - **健康检查**：`GET /health`（免 Key 本机探针，返回 `{"ok":true,"service":"local-model-hub","runtime":"rust"}`）
-- **请求鉴权**：使用本机入口 Key（`hub.key`）传入 `Authorization: Bearer <hub-key>`；`/v1/messages` 同时支持 `x-api-key`，若同时存在且冲突则拒绝（`401`）。
-- **模型路由**：使用中央模型 ID（如 `zenmux/anthropic/claude-sonnet-5.5`）；客户端通过 `hub` provider 前缀引用。
+- **请求鉴权**：使用本机入口 Key（`hub.key`）传入 `Authorization: Bearer <hub-key>`；`/v1/messages` 同时支持 `x-api-key`，`/v1/realtime` 同时支持 `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`，若同时存在且冲突则拒绝（`401`）。
+- **模型路由**：使用中央模型 ID（如 `zenmux/anthropic/claude-sonnet-5.5`）；客户端通过 `hub` provider 前缀引用，或使用 `/p/<prefix>/v1` 直接传入上游模型 ID。
 
 ### 协议与诊断行为
 
-- **原样流式透传**：SSE 增量分片、思考字段、工具调用、图片、缓存参数与厂商字段均原样透传；`max_tokens`（或 `max_completion_tokens`）受中央配置 `maxTokens` 上限约束。网关限制请求体最大 `20 MiB`（`30s` 读取超时）、响应体最大 `64 MiB`、并发推理信号量上限 `8`（超出返回 `429 LOCAL_CONCURRENCY_LIMIT`）。
+- **原样流式透传**：SSE 增量分片、二进制音频（`audio/*`）、multipart 文件、WebSocket 数据帧、思考字段、工具调用、图片、缓存参数与厂商字段均原样透传；`max_tokens` / `max_completion_tokens`（或 `/v1/responses` 的 `max_output_tokens`）在已配置模型目录时受 `maxTokens` 上限约束。直连 OpenAI（`api.openai.com`）或配置了 `maxTokensField: "max_completion_tokens"` 的模型会在 `/v1/chat/completions` 转发 `max_completion_tokens` 并剥离 `max_tokens`。网关限制 JSON 请求体最大 `20 MiB`（`30s` 读取超时）、multipart / 资源上传最大 `25 MiB`（`60s` 读取超时）、响应体最大 `64 MiB`、并发推理信号量上限 `8`（超出返回 `429 LOCAL_CONCURRENCY_LIMIT`）。
 - **原生 Anthropic 路由**：自动映射 ZenMux（`https://zenmux.ai/api/anthropic`）、GLM（`https://open.bigmodel.cn/api/anthropic`、`https://api.z.ai/api/anthropic`）、MiniMax（`https://api.minimax.cn/anthropic`、`.minimaxi.com`、`.minimax.io`）、DeepSeek（`https://api.deepseek.com/anthropic`）、Kimi Code（`https://api.kimi.com/coding`）与 LongCat（`https://api.longcat.chat/anthropic`，按上游要求使用 Bearer 认证），自定义供应商可配置 `anthropicBaseURL`。
-- **上游 402 账单分类**：保留 HTTP `402` 与 `UPSTREAM_402` 机器码，仅按白名单错误码输出固定中文说明（`subscription_quota_exhausted`、`insufficient_credit` 或 `payment_required`），不回显上游任意错误文本。
+- **上游 402 与 429 insufficient_quota 账单分类**：保留 HTTP `402` 与 `UPSTREAM_402` 机器码，按白名单错误码输出固定中文说明（`subscription_quota_exhausted`、`insufficient_credit` 或 `payment_required`），并将携带 `insufficient_quota` 的 HTTP `429` 归类为 `UPSTREAM_429`（`insufficient_credit`），不回显上游任意错误文本。
 - **上游 TLS 校验**使用系统信任库和内置 Mozilla WebPKI 根证书，适用于推理请求及供应商连通性检测。系统信任库无法加载时，仍使用内置根证书校验证书与主机名。企业网络使用自有 CA 时，将根证书加入系统信任库后重启 Loom 服务。`loom doctor` 会显示命令行进程载入的系统根证书数量。Loom 进程设置 `SSL_CERT_FILE` 或 `SSL_CERT_DIR` 时，这些路径会替代默认的系统根证书来源。
 - **网络传输 502 分类**：保留 HTTP `502` 与 `UPSTREAM_UNAVAILABLE`，按 `timeout`、`request_invalid`、`tls_error`、`dns_error`、`connect_failed`、`transport_failed` 输出固定诊断分类，不暴露上游 URL 或凭据。
 
@@ -123,7 +130,7 @@ loom console --host 127.0.0.1            # 若浏览器不支持 *.localhost 可
 
 管控台独立监听 `127.0.0.1:4320`（可通过 `loom serve --admin-port <端口>` 指定）。`loom console`（及 macOS `Loom.app`）使用 `hub.key` 调用 `POST /api/launch`（携带 `Origin` 头会被拒绝）换取 60 秒一次性票据，兑换为 8 小时 `HttpOnly; SameSite=Strict` 会话 Cookie（`loom_console`）。网页工作台内含七个视图：
 
-- **新手向导（Onboarding）**：首次无可用模型时自动打开，提供 6 大预设厂商与自定义 HTTPS 厂商的分步引导、Key 申请外链、避坑说明与一键保存测通。
+- **新手向导（Onboarding）**：首次无可用模型时自动打开，提供 7 大预设厂商与自定义 HTTPS 厂商的分步引导、Key 申请外链、避坑说明与一键保存测通。
 - **模型厂商（Providers）**：集中启停供应商、无回显轮换 Key、开关公共目录补充、启用/停用或增删单个模型，并支持指定模型执行单 Token 连通性探测与白名单错误诊断。
 - **客户端接入与网络（Integrations）**：查看并一键同步 `pi`、`OpenCode V2`、`Claude Code`，复制通用 OpenAI/Anthropic 入口地址（绝不暴露 `hub.key` 明文），以及设置或关闭本机持久 HTTP/HTTPS 出站代理。
 - **概览（Overview）**：支持按时间窗口（`24h` / `7d` / `30d`）、供应商、模型与 harness 筛选；展示输入/输出 Token 曲线、缓存读写分解、Token 加权缓存命中率、平均首 Token 延迟（TTFT）、请求耗时 P50 / P95 与成功/异常数。缺失 usage 保持未知（`—`），reasoning 细分不二次叠加到输出中，不将厂商余额/订阅积分混入 Token 统计。
@@ -193,12 +200,13 @@ Loom 在构建上游 HTTP 客户端时显式调用 `.no_proxy()`，**不读取**
 - **OpenCode V2**（`~/.config/opencode/opencode.json` 或无注释的 `~/.config/opencode/opencode.jsonc`；若 `opencode.jsonc` 含注释或与 `opencode.json` 并存则拒绝覆盖）与插件 `~/.config/opencode/plugins/loom-observability/index.ts`（[integrations/opencode2.ts](integrations/opencode2.ts)，基于 `ctx.session.hook("http.request")`）。
 - **Claude Code**（仅当 `~/.claude/settings.json` 已存在时增量更新，保留主题、权限模式与其他无关配置）。
 
-### DeepSeek 与 LongCat 思考控制适配
+### DeepSeek、LongCat 与 OpenAI 思考控制适配
 
 客户端连接本机回环地址时，其内置的 URL 厂商识别无法直接感知真实上游。`loom sync` 会根据 `providers.json` 中的实际 `baseURL` 写入准确能力声明：
 
 - **DeepSeek（`api.deepseek.com`）**：为 `pi` 写入 `compat.thinkingFormat: "deepseek"` 与 `thinkingLevelMap`（`minimal -> low`、`low -> low`、`medium/high/xhigh -> high`、`max -> max`）；为 OpenCode V2 写入 `capabilities.reasoning` 对象及 `none` / `low` / `high` / `max` 四档 `variants`（显式切换 `thinking.type` 为 `"disabled"` / `"enabled"`），不覆盖用户默认档位。自定义 `piCompat` 与模型级 `compat` / `thinkingLevelMap` 继续生效。
 - **LongCat（`api.longcat.chat`）**：预设写入 `piCompat: {"thinkingFormat": "deepseek", "supportsReasoningEffort": false}`，使 `pi` 仅切换 `thinking.type`（`enabled`/`disabled`），不发送未声明支持的 `reasoning_effort`。
+- **OpenAI（`api.openai.com`）**：为 `pi` 写入 `compat.maxTokensField: "max_completion_tokens"`、`supportsDeveloperRole: true`、`requiresReasoningContentOnAssistantMessages: false`，并为思考模型写入 `supportsReasoningEffort: true` 与 `thinkingLevelMap`（`minimal/low -> low`、`medium -> medium`、`high/xhigh/max -> high`）。OpenAI 模型会同步到 `pi` 与 OpenCode V2，不会写入仅支持 Anthropic 原生协议的 Claude Code 模型选择器。
 
 可使用本机模拟服务验证真实 `pi-ai` SDK 的出站思考参数（不接触真实 Key 与上游）：
 

@@ -125,6 +125,22 @@ pub const PRESETS: &[PresetInfo] = &[
         pitfall_hint: "请填写美团 LongCat 开放平台 API Key，不是网页登录 Cookie/令牌。",
         models: &[("LongCat-2.5", "LongCat 2.5")],
     },
+    PresetInfo {
+        id: "openai",
+        name: "OpenAI · 官方 API",
+        base: "https://api.openai.com/v1",
+        billing: "OpenAI API 钱包 / 赠金",
+        key_hint: "OpenAI Platform API Key（不是 ChatGPT 网页订阅 OAuth）",
+        docs_url: "https://platform.openai.com/docs/quickstart",
+        key_url: "https://platform.openai.com/api-keys",
+        region_hint: "海外直连或配置本机代理",
+        pitfall_hint: "请使用 platform.openai.com 的 API Key（sk-...），与 ChatGPT Plus/Pro 网页订阅分开计费。",
+        models: &[
+            ("gpt-5.4-mini", "GPT-5.4 Mini"),
+            ("gpt-5.4", "GPT-5.4"),
+            ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ],
+    },
 ];
 
 pub fn models_json(ids: &[(&str, &str)], reasoning: bool) -> Value {
@@ -143,6 +159,23 @@ pub fn models_json(ids: &[(&str, &str)], reasoning: bool) -> Value {
 }
 
 pub fn preset_provider(p: &PresetInfo, key: &Path) -> Value {
+    let models = if p.id == "openai" {
+        let catalog = bundled::models_for_base(p.base).unwrap_or_default();
+        json!(
+            p.models
+                .iter()
+                .map(|(id, name)| {
+                    catalog
+                        .iter()
+                        .find(|m| m["id"].as_str() == Some(*id))
+                        .cloned()
+                        .unwrap_or_else(|| models_json(&[(*id, *name)], true)[0].clone())
+                })
+                .collect::<Vec<_>>()
+        )
+    } else {
+        models_json(p.models, true)
+    };
     let mut value = json!({
         "prefix": p.id,
         "name": p.name,
@@ -150,7 +183,7 @@ pub fn preset_provider(p: &PresetInfo, key: &Path) -> Value {
         "billing": p.billing,
         "enabled": true,
         "keyFile": key,
-        "models": models_json(p.models, true)
+        "models": models
     });
     if p.id == "longcat" {
         // LongCat uses the same enabled/disabled thinking object, not DeepSeek's effort levels.
@@ -457,6 +490,7 @@ pub async fn setup_snapshot(
             "preset_id": preset_meta.map(|pr| pr.id),
             "name": p["name"].as_str().unwrap_or(pid),
             "base_url": p["baseURL"].as_str().unwrap_or(""),
+            "provider_base_url": format!("http://127.0.0.1:{gateway_port}/p/{prefix}/v1"),
             "anthropic_base_url": p["anthropicBaseURL"].as_str(),
             "anthropic_supported": config::anthropic(p).ok().flatten().is_some(),
             "billing": p["billing"].as_str().unwrap_or("自定义通道"),
@@ -1031,12 +1065,21 @@ pub async fn verify_provider(
     };
 
     let started = Instant::now();
-    let payload = json!({
+    let target_model_json = models
+        .iter()
+        .find(|m| m["id"].as_str() == Some(target_model.as_str()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut payload = json!({
         "model": target_model,
         "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
         "stream": false
     });
+    if config::uses_max_completion_tokens(provider, &target_model_json) {
+        payload["max_completion_tokens"] = json!(16);
+    } else {
+        payload["max_tokens"] = json!(1);
+    }
     let response = match client
         .post(&target_url)
         .bearer_auth(&upstream_key)
@@ -1093,10 +1136,19 @@ pub async fn verify_provider(
             "bad_request",
             "上游已收到鉴权请求，但拒绝了默认测试参数（HTTP 400）：可切换该厂商下其他模型再测，或直接在实际客户端验证。".to_string(),
         ),
-        429 => (
-            "rate_limited",
-            "API Key 鉴权有效，但当前触发上游频率或并发限制（HTTP 429），稍后即可正常使用。".to_string(),
-        ),
+        429 => {
+            let bytes = response.bytes().await.unwrap_or_default();
+            let body: Value = serde_json::from_slice(&bytes[..bytes.len().min(16384)])
+                .unwrap_or(Value::Null);
+            if let Some((cat, msg)) = gateway::classify_429(&body) {
+                (cat, msg.to_string())
+            } else {
+                (
+                    "rate_limited",
+                    "API Key 鉴权有效，但当前触发上游频率或并发限制（HTTP 429），稍后即可正常使用。".to_string(),
+                )
+            }
+        }
         500..=599 => (
             "upstream_error",
             "上游厂商服务暂时异常（HTTP 5xx），本机配置无需重填，请稍后再试。".to_string(),
@@ -1341,7 +1393,7 @@ mod tests {
 
         let initial = setup_snapshot(&d, &h, 4319, None).await.unwrap();
         assert_eq!(initial["needs_setup"], true);
-        assert_eq!(initial["presets"].as_array().unwrap().len(), 6);
+        assert_eq!(initial["presets"].as_array().unwrap().len(), 7);
 
         let res = upsert_preset(&d, &h, 4319, "deepseek", Some("FIXTURE_DS_KEY"), None).unwrap();
         assert_eq!(res["ok"], true);
@@ -1490,6 +1542,91 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(rate["category"], "rate_limited");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_provider_uses_max_completion_tokens_and_classifies_insufficient_quota_429() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("data");
+        let h = t.path().join("home");
+        upsert_preset(&d, &h, 4319, "openai", Some("OPENAI_PROBE_FIXTURE"), None).unwrap();
+
+        let app = Router::new()
+            .route(
+                "/ok",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["model"], "gpt-5.4-mini");
+                    assert_eq!(body["max_completion_tokens"], 16);
+                    assert!(body.get("max_tokens").is_none());
+                    Json(json!({"choices": [{"message": {"content": "pong"}}]}))
+                }),
+            )
+            .route(
+                "/quota429",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "error": {
+                                "type": "insufficient_quota",
+                                "code": "insufficient_quota",
+                                "message": "PRIVATE_TEXT"
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/rate429",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "error": {
+                                "type": "requests",
+                                "code": "rate_limit_exceeded",
+                                "message": "PRIVATE_RATE_TEXT"
+                            }
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let ok = verify_provider(&d, "local-openai", None, Some(&format!("http://{addr}/ok")))
+            .await
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["model"], "gpt-5.4-mini");
+
+        let quota = verify_provider(
+            &d,
+            "local-openai",
+            None,
+            Some(&format!("http://{addr}/quota429")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(quota["ok"], false);
+        assert_eq!(quota["category"], "insufficient_credit");
+        let quota_str = serde_json::to_string(&quota).unwrap();
+        assert!(!quota_str.contains("PRIVATE_TEXT"));
+        assert!(!quota_str.contains("OPENAI_PROBE_FIXTURE"));
+
+        let rate = verify_provider(
+            &d,
+            "local-openai",
+            None,
+            Some(&format!("http://{addr}/rate429")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rate["ok"], false);
         assert_eq!(rate["category"], "rate_limited");
 
         server.abort();

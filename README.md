@@ -70,6 +70,7 @@ loom add                       # Interactive selection (all presets by default)
 loom add zenmux deepseek        # Prompt only for selected presets
 loom add kimi                  # Rotate key on an existing preset (Enter to keep current key)
 loom add longcat               # Configure Meituan LongCat with hidden Open Platform key input
+loom add openai                # Configure OpenAI Official API with hidden Platform API key input
 loom add --custom              # Configure a custom HTTPS OpenAI/Anthropic provider
 ```
 
@@ -81,12 +82,13 @@ loom add --custom              # Configure a custom HTTPS OpenAI/Anthropic provi
 | 4 | `deepseek` | DeepSeek API Wallet | Open Platform API Key | `deepseek-flash`, `deepseek-v4-pro` |
 | 5 | `kimi` | Kimi Code Subscription | Kimi Code API Key (not Moonshot Open Platform Key) | `k3.1-pro`, `k3.1-pro-highspeed`, `k3`, `k3-256k`, `kimi-for-coding`, `kimi-for-coding-highspeed` |
 | 6 | `longcat` | LongCat Open Platform | LongCat API Key (not web session token) | `LongCat-2.5` |
+| 7 | `openai` | OpenAI Official API | Platform API Key (`sk-...`, separate from ChatGPT subscription) | `gpt-5.4-mini`, `gpt-5.4`, `gpt-6.2-sol` + bundled `gpt-5.4-nano`, `gpt-6-luna`, `gpt-6.2-astra`, `gpt-4.1-mini`, `gpt-4.1` |
 
-Preset references: [ZenMux](https://zenmux.ai/docs/guide/quickstart.html), [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/quick-start), [MiniMax](https://platform.minimax.cn/docs/m-plan/quickstart), [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing-details-cny/), [Kimi Code](https://www.kimi.com/code/docs/), and [LongCat](https://longcat.chat/platform/docs/zh/). Preset defaults use `128000` context window and `8192` max output tokens unless overridden in `providers.json` or the bundled catalogs.
+Preset references: [ZenMux](https://zenmux.ai/docs/guide/quickstart.html), [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/quick-start), [MiniMax](https://platform.minimax.cn/docs/m-plan/quickstart), [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing-details-cny/), [Kimi Code](https://www.kimi.com/code/docs/), [LongCat](https://longcat.chat/platform/docs/zh/), and [OpenAI](https://platform.openai.com/docs/quickstart). Preset defaults use `128000` context window and `8192` max output tokens unless overridden in `providers.json` or the bundled catalogs.
 
 ### Bundled Multi-Machine Catalogs
 
-Loom embeds [catalog/zenmux.json](catalog/zenmux.json), [catalog/glm.json](catalog/glm.json), and [catalog/kimi.json](catalog/kimi.json) at compile time:
+Loom embeds [catalog/zenmux.json](catalog/zenmux.json), [catalog/glm.json](catalog/glm.json), [catalog/kimi.json](catalog/kimi.json), and [catalog/openai.json](catalog/openai.json) at compile time:
 
 - Existing providers matching those official `baseURL` endpoints automatically receive newly bundled models at runtime without modifying your private `providers.json` or key files.
 - Machines without a configured provider will not auto-create one.
@@ -97,18 +99,23 @@ Loom embeds [catalog/zenmux.json](catalog/zenmux.json), [catalog/glm.json](catal
 
 ## OpenAI & Anthropic Gateway API
 
-- **OpenAI Base URL**: `http://127.0.0.1:4319/v1` (`POST /v1/chat/completions`)
+- **Unified OpenAI Base URL**: `http://127.0.0.1:4319/v1`
+  - **Model-routed JSON & SSE endpoints** (routed by `<prefix>/<model>`, or `<model>` with `x-loom-provider: <prefix>`): `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/responses/input_tokens`, `POST /v1/responses/compact`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/speech`, `POST /v1/moderations`, `POST /v1/realtime/sessions`, `POST /v1/realtime/client_secrets`, `POST /v1/realtime/transcription_sessions`
+  - **Multipart upload endpoints** (model field rewritten cleanly, binary files preserved byte-for-byte): `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/images/edits`, `POST /v1/images/variations`
+  - **Realtime WebSocket**: `GET ws://127.0.0.1:4319/v1/realtime?model=<prefix>/<model>` (accepts `Authorization: Bearer <hub-key>` or `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`)
+  - **Stateful & resource endpoints** (require explicit `x-loom-provider: <prefix>` header on `/v1/*`, or use the provider-scoped Base URL below): `/v1/files*`, `/v1/batches*`, `/v1/vector_stores*`, `/v1/fine_tuning/*`, `/v1/uploads*`, `/v1/containers*`, `/v1/responses/{id}*`, `POST /v1/realtime/calls`, `GET /v1/models/{id}`
+- **Provider-Scoped Base URL**: `http://127.0.0.1:4319/p/<prefix>/v1` (for example `http://127.0.0.1:4319/p/openai/v1`) — exposes every endpoint above (including `GET /models`, `GET/POST/DELETE` on `files`, `batches`, `vector_stores`, `fine_tuning`, `uploads`, `containers`, `responses/{id}`, and WebSocket `realtime`) with standard unprefixed model IDs and strict billing isolation.
 - **Anthropic Base URL**: `http://127.0.0.1:4319` (`POST /v1/messages`)
-- **Model Directory**: `GET /v1/models` (returns Anthropic-native model list format when Anthropic headers such as `anthropic-version` or `x-api-key` are present; OpenAI list format otherwise)
+- **Model Directory**: `GET /v1/models` (returns Anthropic-native model list format when Anthropic headers such as `anthropic-version` or `x-api-key` are present; OpenAI list format otherwise; `GET /p/<prefix>/v1/models` proxies the upstream provider's `/models` list)
 - **Health Check**: `GET /health` (unauthenticated loopback probe returning `{"ok":true,"service":"local-model-hub","runtime":"rust"}`)
-- **Gateway Authentication**: Local hub key (`hub.key`) via `Authorization: Bearer <hub-key>`; `/v1/messages` also accepts `x-api-key`, rejecting conflicting credentials (`401`).
-- **Model Routing**: Request models by central ID such as `zenmux/anthropic/claude-sonnet-5.5` (clients under `hub` resolve `hub/<provider>/<model>`).
+- **Gateway Authentication**: Local hub key (`hub.key`) via `Authorization: Bearer <hub-key>`; `/v1/messages` also accepts `x-api-key` and `/v1/realtime` also accepts `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`, rejecting conflicting credentials (`401`).
+- **Model Routing**: Request models by central ID such as `zenmux/anthropic/claude-sonnet-5.5` (clients under `hub` resolve `hub/<provider>/<model>`), or use `/p/<prefix>/v1` with native upstream model IDs.
 
 ### Protocol & Diagnostic Behavior
 
-- **Byte-for-byte streaming passthrough**: SSE chunks, reasoning fields, tool calls, images, cache hints, and vendor fields are forwarded untouched; `max_tokens` (or `max_completion_tokens`) is clamped to the model's configured `maxTokens` ceiling. Request bodies are capped at `20 MiB` (`30s` read timeout), responses at `64 MiB`, and concurrent in-flight inference requests at `8` semaphore permits (`429 LOCAL_CONCURRENCY_LIMIT`).
+- **Byte-for-byte streaming passthrough**: SSE chunks, binary audio (`audio/*`), multipart files, WebSocket frames, reasoning fields, tool calls, images, cache hints, and vendor fields are forwarded untouched; `max_tokens` / `max_completion_tokens` (or `max_output_tokens` on `/v1/responses`) is clamped to the model's configured `maxTokens` ceiling when configured. For direct OpenAI (`api.openai.com`) or models configured with `maxTokensField: "max_completion_tokens"`, `/v1/chat/completions` forwards `max_completion_tokens` and omits `max_tokens`. Request bodies are capped at `20 MiB` (`30s` read timeout) for JSON and `25 MiB` (`60s` read timeout) for multipart/resource uploads, responses at `64 MiB`, and concurrent in-flight inference requests at `8` semaphore permits (`429 LOCAL_CONCURRENCY_LIMIT`).
 - **Native Anthropic routes**: Mapped automatically for ZenMux (`https://zenmux.ai/api/anthropic`), GLM (`https://open.bigmodel.cn/api/anthropic`, `https://api.z.ai/api/anthropic`), MiniMax (`https://api.minimax.cn/anthropic`, `.minimaxi.com`, `.minimax.io`), DeepSeek (`https://api.deepseek.com/anthropic`), Kimi Code (`https://api.kimi.com/coding`), and LongCat (`https://api.longcat.chat/anthropic`, using Bearer authentication per upstream requirement), or custom `anthropicBaseURL`.
-- **Upstream `402` explanations**: Returns HTTP `402` (`UPSTREAM_402`) with safe, whitelisted category hints (`subscription_quota_exhausted`, `insufficient_credit`, or `payment_required`) without leaking raw upstream prose.
+- **Upstream `402` & `429 insufficient_quota` explanations**: Returns HTTP `402` (`UPSTREAM_402`) with safe, whitelisted category hints (`subscription_quota_exhausted`, `insufficient_credit`, or `payment_required`), and classifies HTTP `429` errors with `insufficient_quota` as `UPSTREAM_429` (`insufficient_credit`) without leaking raw upstream prose.
 - **Upstream TLS** uses the system trust store and the bundled Mozilla WebPKI roots for inference and provider connectivity checks. If the system store cannot be loaded, Loom still uses the bundled roots to verify certificates and hostnames. If your network uses a corporate CA, add it to the system trust store and restart the Loom service. `loom doctor` reports how many system roots the CLI loaded. When set in the Loom process, `SSL_CERT_FILE` or `SSL_CERT_DIR` overrides the default source of system roots.
 - **Transport `502` diagnostics**: Returns HTTP `502` (`UPSTREAM_UNAVAILABLE`) classified into fixed categories (`timeout`, `request_invalid`, `tls_error`, `dns_error`, `connect_failed`, `transport_failed`) without exposing upstream URLs or credentials.
 
@@ -124,7 +131,7 @@ loom console --host 127.0.0.1            # Fallback host if browser does not res
 
 The management console listens separately on `127.0.0.1:4320` (configurable via `--admin-port` on `loom serve`). `loom console` (and macOS `Loom.app`) exchanges `hub.key` over `POST /api/launch` (blocked if `Origin` is present) for a 60-second single-use ticket, exchanged for an 8-hour `HttpOnly; SameSite=Strict` session cookie (`loom_console`). Seven integrated views cover the full lifecycle:
 
-- **Onboarding Wizard**: Automatically opens on fresh installs when no active models are configured; guides users through 6 preset vendors and custom HTTPS endpoints with official key links, pitfall tips, and live connectivity tests.
+- **Onboarding Wizard**: Automatically opens on fresh installs when no active models are configured; guides users through 7 preset vendors and custom HTTPS endpoints with official key links, pitfall tips, and live connectivity tests.
 - **Providers Manager**: Enable/disable providers, rotate API keys without echoing old credentials, toggle bundled public model catalogs, enable/disable or add/remove individual models, and run safe 1-token upstream probes with whitelisted error diagnostics.
 - **Integrations & Network**: Inspect and trigger sync for `pi`, `OpenCode V2`, and `Claude Code`, copy generic OpenAI/Anthropic base URLs (never displaying `hub.key` contents), and configure or disable the persistent loopback outbound HTTP/HTTPS proxy.
 - **Overview**: Filter by time window (`24h` / `7d` / `30d`), provider, model, and harness; view input/output token curves, cache read/write breakdown, token-weighted cache hit rate, average TTFT, P50/P95 latency, and success/error counts. Unknown usage stays unknown (`—`), reasoning tokens are never double-counted into output totals, and vendor wallet balances are never fabricated.
@@ -194,12 +201,13 @@ Running `loom sync` (or updating `providers.json` while `loom serve` watches it 
 - **OpenCode V2** (`~/.config/opencode/opencode.json`, or comment-free `~/.config/opencode/opencode.jsonc`; refuses to overwrite if `opencode.jsonc` has comments or both files exist) and plugin `~/.config/opencode/plugins/loom-observability/index.ts` ([integrations/opencode2.ts](integrations/opencode2.ts), using `ctx.session.hook("http.request")`).
 - **Claude Code** (`~/.claude/settings.json`, updated only if it already exists, preserving themes, permissions, and unrelated OAuth/providers).
 
-### DeepSeek & LongCat Thinking Controls
+### DeepSeek, LongCat & OpenAI Thinking Controls
 
-Because clients connect only to `127.0.0.1`, URL-based vendor detection inside client SDKs cannot recognize DeepSeek or LongCat behind the gateway. `loom sync` detects the actual upstream host from `providers.json` and emits explicit client capabilities:
+Because clients connect only to `127.0.0.1`, URL-based vendor detection inside client SDKs cannot recognize DeepSeek, LongCat, or OpenAI behind the gateway. `loom sync` detects the actual upstream host from `providers.json` and emits explicit client capabilities:
 
 - **DeepSeek (`api.deepseek.com`)**: Sets `compat.thinkingFormat: "deepseek"` and `thinkingLevelMap` (`minimal -> low`, `low -> low`, `medium/high/xhigh -> high`, `max -> max`) for `pi`, and emits `capabilities.reasoning` object plus `none` / `low` / `high` / `max` `variants` (`thinking.type: "disabled"` vs `"enabled"`) for OpenCode V2 without overriding user defaults. Custom `piCompat` and model-level `compat` / `thinkingLevelMap` remain supported.
 - **LongCat (`api.longcat.chat`)**: Preset configures `piCompat: {"thinkingFormat": "deepseek", "supportsReasoningEffort": false}` so `pi` toggles `thinking.type` (`enabled`/`disabled`) without sending unsupported `reasoning_effort`.
+- **OpenAI (`api.openai.com`)**: Sets `compat.maxTokensField: "max_completion_tokens"`, `supportsDeveloperRole: true`, `requiresReasoningContentOnAssistantMessages: false`, and for reasoning models sets `supportsReasoningEffort: true` with `thinkingLevelMap` (`minimal/low -> low`, `medium -> medium`, `high/xhigh/max -> high`) for `pi`. OpenAI models are synced to `pi` and OpenCode V2 while excluded from the Anthropic-only Claude Code model picker.
 
 Run the optional real `pi-ai` SDK loopback verification (uses a local mock server, no real keys or upstream calls):
 
