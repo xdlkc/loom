@@ -108,7 +108,7 @@ Loom embeds [catalog/zenmux.json](catalog/zenmux.json), [catalog/glm.json](catal
 - **Anthropic Base URL**: `http://127.0.0.1:4319` (`POST /v1/messages`, `POST /v1/messages/count_tokens`)
 - **Model Directory**: `GET /v1/models` (returns Anthropic-native model list format when Anthropic headers such as `anthropic-version` or `x-api-key` are present; OpenAI list format otherwise; `GET /p/<prefix>/v1/models` proxies the upstream provider's `/models` list)
 - **Health Check**: `GET /health` (unauthenticated loopback probe returning `{"ok":true,"service":"local-model-hub","runtime":"rust"}`)
-- **Gateway Authentication**: Local hub key (`hub.key`) via `Authorization: Bearer <hub-key>`; `/v1/messages` (and `/v1/messages/count_tokens`) also accepts `x-api-key` and WebSocket routes (`/v1/realtime`, `/ws/v1/t2a_v2`) also accept `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`, rejecting conflicting credentials (`401`).
+- **Gateway Authentication**: Local hub key (`hub.key`) via `Authorization: Bearer <hub-key>`; `/v1/messages` (and `/v1/messages/count_tokens`) also accepts `x-api-key`, and `/v1/realtime` (plus `/p/<prefix>/v1/realtime`) also accepts `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>` (while `/ws/v1/t2a_v2` and `/p/<prefix>/ws/v1/t2a_v2` use `Authorization: Bearer <hub-key>`), rejecting conflicting credentials (`401`).
 - **Model Routing**: Request models by central ID such as `zenmux/anthropic/claude-sonnet-5.5` (clients under `hub` resolve `hub/<provider>/<model>`), or use `/p/<prefix>/v1` with native upstream model IDs.
 
 ### Provider-Specific Non-Chat APIs

@@ -107,7 +107,7 @@ Loom 在编译期嵌入 [catalog/zenmux.json](catalog/zenmux.json)、[catalog/gl
 - **Anthropic Base URL**：`http://127.0.0.1:4319`（`POST /v1/messages`、`POST /v1/messages/count_tokens`）
 - **模型目录**：`GET /v1/models`（携带 `anthropic-version` 或 `x-api-key` 等 Anthropic 请求头时返回原生列表格式，否则返回 OpenAI 列表格式；`GET /p/<prefix>/v1/models` 直接代理上游供应商的 `/models` 列表）
 - **健康检查**：`GET /health`（免 Key 本机探针，返回 `{"ok":true,"service":"local-model-hub","runtime":"rust"}`）
-- **请求鉴权**：使用本机入口 Key（`hub.key`）传入 `Authorization: Bearer <hub-key>`；`/v1/messages`（及 `/v1/messages/count_tokens`）同时支持 `x-api-key`，WebSocket 路由（`/v1/realtime`、`/ws/v1/t2a_v2`）同时支持 `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`，若同时存在且冲突则拒绝（`401`）。
+- **请求鉴权**：使用本机入口 Key（`hub.key`）传入 `Authorization: Bearer <hub-key>`；`/v1/messages`（及 `/v1/messages/count_tokens`）同时支持 `x-api-key`，`/v1/realtime`（及 `/p/<prefix>/v1/realtime`）同时支持 `Sec-WebSocket-Protocol: openai-insecure-api-key.<hub-key>`（而 `/ws/v1/t2a_v2` 与 `/p/<prefix>/ws/v1/t2a_v2` 仅使用 `Authorization: Bearer <hub-key>`），若同时存在且冲突则拒绝（`401`）。
 - **模型路由**：使用中央模型 ID（如 `zenmux/anthropic/claude-sonnet-5.5`）；客户端通过 `hub` provider 前缀引用，或使用 `/p/<prefix>/v1` 直接传入上游模型 ID。
 
 ### 供应商专用非对话 API
