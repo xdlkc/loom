@@ -101,6 +101,7 @@ fn vendor_capabilities(kind: ProviderKind, has_anthropic: bool) -> Vec<&'static 
         }
         Vendor::Glm => vec![
             "speech",
+            "voices",
             "transcriptions",
             "images",
             "embeddings",
@@ -112,7 +113,15 @@ fn vendor_capabilities(kind: ProviderKind, has_anthropic: bool) -> Vec<&'static 
             "tokens",
         ],
         Vendor::MiniMax => {
-            let mut caps = vec!["speech", "images", "embeddings", "videos", "music", "tasks"];
+            let mut caps = vec![
+                "speech",
+                "voices",
+                "images",
+                "embeddings",
+                "videos",
+                "music",
+                "tasks",
+            ];
             if has_anthropic {
                 caps.push("tokens");
             }
@@ -478,6 +487,34 @@ fn multipart_field_str(parts: &[MultipartPart], name: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
+}
+
+fn parse_query_pairs(
+    query: Option<&str>,
+) -> std::result::Result<Vec<(String, String)>, &'static str> {
+    let Some(q) = query.filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    if q.contains('#') || q.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("INVALID_QUERY");
+    }
+    let parsed =
+        reqwest::Url::parse(&format!("http://localhost/?{q}")).map_err(|_| "INVALID_QUERY")?;
+    Ok(parsed.query_pairs().into_owned().collect())
+}
+
+fn encode_query_pairs(pairs: &[(String, String)]) -> Option<String> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut url = reqwest::Url::parse("http://localhost/").ok()?;
+    {
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in pairs {
+            qp.append_pair(k, v);
+        }
+    }
+    url.query().map(String::from)
 }
 
 #[cfg(test)]
@@ -1078,6 +1115,7 @@ pub async fn handle(State(app): State<App>, req: Request) -> Response {
 
     let res = match (method.as_str(), subpath) {
         ("POST", "speech") => handle_speech(&ctx, req, &mut trace).await,
+        ("GET", "voices") => handle_voices(&ctx, &mut trace).await,
         ("POST", "transcriptions") => handle_transcriptions(&ctx, req, &mut trace).await,
         ("POST", "images") => handle_images(&ctx, req, &mut trace).await,
         ("POST", "embeddings") => handle_embeddings(&ctx, req, &mut trace).await,
@@ -1304,6 +1342,295 @@ async fn handle_speech(
                 .unwrap_or(&fmt)
                 .to_string();
             emit_minimax_audio(&target, &output_mode, &actual_fmt, &v, usage_json, trace)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceFilter {
+    All,
+    System,
+    Cloned,
+    Generated,
+}
+
+impl VoiceFilter {
+    fn parse(raw: Option<&str>) -> std::result::Result<Self, &'static str> {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::All);
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "system" | "official" => Ok(Self::System),
+            "cloned" | "private" | "voice_cloning" => Ok(Self::Cloned),
+            "generated" | "voice_generation" => Ok(Self::Generated),
+            _ => Err("INVALID_VOICE_TYPE"),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::System => "system",
+            Self::Cloned => "cloned",
+            Self::Generated => "generated",
+        }
+    }
+}
+
+fn minimax_voice_description(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(Value::Array(arr)) => {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                Value::Null
+            } else {
+                json!(parts.join("\n"))
+            }
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => json!(s.trim()),
+        _ => Value::Null,
+    }
+}
+
+fn normalize_minimax_voices(v: &Value, name_filter: Option<&str>) -> Vec<Value> {
+    let needle = name_filter.map(str::to_lowercase);
+    let mut voices = Vec::new();
+    for (field, kind) in [
+        ("system_voice", "system"),
+        ("voice_cloning", "cloned"),
+        ("voice_generation", "generated"),
+    ] {
+        let Some(arr) = v.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let Some(id) = non_empty_str(item, "voice_id") else {
+                continue;
+            };
+            let name = non_empty_str(item, "voice_name").unwrap_or(id);
+            let description = minimax_voice_description(item.get("description"));
+            let created_at = non_empty_str(item, "created_time")
+                .map(|s| json!(s))
+                .unwrap_or(Value::Null);
+            if let Some(ref q) = needle {
+                let desc_match = description
+                    .as_str()
+                    .is_some_and(|d| d.to_lowercase().contains(q));
+                if !id.to_lowercase().contains(q) && !name.to_lowercase().contains(q) && !desc_match
+                {
+                    continue;
+                }
+            }
+            voices.push(json!({
+                "id": id,
+                "name": name,
+                "type": kind,
+                "description": description,
+                "created_at": created_at,
+                "preview_url": Value::Null,
+            }));
+        }
+    }
+    voices
+}
+
+fn normalize_glm_voice_type(raw: Option<&str>) -> Value {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return json!("unknown");
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "official" | "system" | "public" => json!("system"),
+        "private" | "cloned" | "custom" => json!("cloned"),
+        other => json!(other),
+    }
+}
+
+fn normalize_glm_voices(v: &Value) -> Vec<Value> {
+    let Some(arr) = v.get("voice_list").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut voices = Vec::new();
+    for item in arr {
+        let Some(id) = non_empty_str(item, "voice") else {
+            continue;
+        };
+        let name = non_empty_str(item, "voice_name").unwrap_or(id);
+        let voice_type = normalize_glm_voice_type(non_empty_str(item, "voice_type"));
+        let created_at = non_empty_str(item, "create_time")
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null);
+        let preview_url = non_empty_str(item, "download_url")
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null);
+        voices.push(json!({
+            "id": id,
+            "name": name,
+            "type": voice_type,
+            "description": Value::Null,
+            "created_at": created_at,
+            "preview_url": preview_url,
+        }));
+    }
+    voices
+}
+
+async fn handle_voices(
+    ctx: &Ctx<'_>,
+    trace: &mut Option<Flight>,
+) -> std::result::Result<Response, RespErr> {
+    let pairs =
+        parse_query_pairs(ctx.query).map_err(|c| Box::new(recorded_code_error(trace, 400, c)))?;
+    let first_non_empty = |key: &str| {
+        pairs
+            .iter()
+            .find(|(k, v)| k == key && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let provider = first_non_empty("provider");
+    let voice_type_raw = first_non_empty("type").or_else(|| first_non_empty("voice_type"));
+    let name_filter = first_non_empty("name").or_else(|| first_non_empty("voice_name"));
+    let passthrough_pairs: Vec<(String, String)> = pairs
+        .into_iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "provider" | "type" | "voice_type" | "name" | "voice_name"
+            )
+        })
+        .collect();
+
+    let target = resolve_target(
+        ctx.registry,
+        ctx.header_prefix,
+        provider.as_deref(),
+        None,
+        false,
+    )
+    .map_err(|c| Box::new(recorded_code_error(trace, 400, c)))?;
+
+    if target.kind.coding_plan {
+        return Err(Box::new(recorded_code_error(
+            trace,
+            501,
+            "CAPABILITY_NOT_SUPPORTED",
+        )));
+    }
+
+    let filter = VoiceFilter::parse(voice_type_raw.as_deref())
+        .map_err(|c| Box::new(recorded_code_error(trace, 400, c)))?;
+
+    let base_url = target.provider["baseURL"].as_str().unwrap_or("");
+    let req_meta = json!({
+        "provider": target.prefix,
+        "type": filter.as_str(),
+        "name": name_filter,
+    });
+
+    match target.kind.vendor {
+        Vendor::OpenAi | Vendor::DeepSeek | Vendor::Moonshot => Err(Box::new(recorded_code_error(
+            trace,
+            501,
+            "CAPABILITY_NOT_SUPPORTED",
+        ))),
+        Vendor::MiniMax => {
+            let mm_voice_type = match filter {
+                VoiceFilter::All => "all",
+                VoiceFilter::System => "system",
+                VoiceFilter::Cloned => "voice_cloning",
+                VoiceFilter::Generated => "voice_generation",
+            };
+            let up_body = json!({ "voice_type": mm_voice_type });
+            let up_query = encode_query_pairs(&passthrough_pairs);
+            prepare_trace(trace, &target, req_meta, up_body.clone());
+            let url = upstream_url_recorded(base_url, "get_voice", up_query.as_deref(), trace)?;
+            let outcome = send_upstream(
+                UpstreamReq {
+                    app: ctx.app,
+                    registry: ctx.registry,
+                    target: &target,
+                    method: reqwest::Method::POST,
+                    url,
+                    body: UpstreamBody::Json(up_body),
+                    use_x_api_key: false,
+                },
+                trace,
+            )
+            .await?;
+            let v = parse_upstream_json(&outcome, trace)?;
+            let voices = normalize_minimax_voices(&v, name_filter.as_deref());
+            Ok(finish_json_response(
+                trace,
+                Usage::default(),
+                None,
+                json!({
+                    "provider": target.prefix,
+                    "vendor": "minimax",
+                    "voices": voices,
+                }),
+            ))
+        }
+        Vendor::Glm => {
+            let glm_voice_type = match filter {
+                VoiceFilter::All => None,
+                VoiceFilter::System => Some("OFFICIAL"),
+                VoiceFilter::Cloned => Some("PRIVATE"),
+                VoiceFilter::Generated => {
+                    return Err(Box::new(recorded_code_error(
+                        trace,
+                        400,
+                        "INVALID_VOICE_TYPE",
+                    )));
+                }
+            };
+            let mut glm_pairs = passthrough_pairs;
+            if let Some(vt) = glm_voice_type {
+                glm_pairs.push(("voice_type".to_string(), vt.to_string()));
+            }
+            if let Some(ref nf) = name_filter {
+                glm_pairs.push(("voice_name".to_string(), nf.clone()));
+            }
+            let up_query = encode_query_pairs(&glm_pairs);
+            prepare_trace(
+                trace,
+                &target,
+                req_meta,
+                json!({
+                    "voice_type": glm_voice_type,
+                    "voice_name": name_filter,
+                }),
+            );
+            let url = upstream_url_recorded(base_url, "voice/list", up_query.as_deref(), trace)?;
+            let outcome = send_upstream(
+                UpstreamReq {
+                    app: ctx.app,
+                    registry: ctx.registry,
+                    target: &target,
+                    method: reqwest::Method::GET,
+                    url,
+                    body: UpstreamBody::Empty,
+                    use_x_api_key: false,
+                },
+                trace,
+            )
+            .await?;
+            let v = parse_upstream_json(&outcome, trace)?;
+            let voices = normalize_glm_voices(&v);
+            Ok(finish_json_response(
+                trace,
+                Usage::default(),
+                None,
+                json!({
+                    "provider": target.prefix,
+                    "vendor": "glm",
+                    "voices": voices,
+                }),
+            ))
         }
     }
 }
@@ -2945,6 +3272,27 @@ mod tests {
                 .unwrap()
                 .contains(&json!("videos"))
         );
+        assert!(
+            find("glm")["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("voices"))
+        );
+        assert!(
+            find("minimax")["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("voices"))
+        );
+        for non_voice_prefix in ["openai", "deepseek", "moonshot", "glmplan", "kimi"] {
+            assert!(
+                !find(non_voice_prefix)["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("voices")),
+                "{non_voice_prefix} should not advertise voices"
+            );
+        }
         assert_eq!(find("glmplan")["mode"], "coding_plan");
         assert!(
             find("glmplan")["capabilities"]
@@ -3761,6 +4109,347 @@ mod tests {
             .unwrap();
         assert_eq!(moonshot_item["status"], "success");
         assert!(moonshot_item["input"].is_null());
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_voices_minimax_glm_and_errors() {
+        let recorded: Arc<Mutex<Vec<(String, RecordedReq)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_mm = recorded.clone();
+        let rec_glm = recorded.clone();
+        let mock = Router::new()
+            .route(
+                "/v1/get_voice",
+                post({
+                    move |req: Request| async move {
+                        let q = req.uri().query().map(String::from);
+                        let body = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        rec_mm.lock().unwrap().push((
+                            "minimax".to_string(),
+                            RecordedReq {
+                                query: q.clone(),
+                                body: body.to_vec(),
+                            },
+                        ));
+                        if q.as_deref() == Some("trigger=2049") {
+                            return Json(json!({
+                                "base_resp": { "status_code": 2049, "status_msg": "invalid api key" }
+                            }))
+                            .into_response();
+                        }
+                        if v["voice_type"] == "system" {
+                            return Json(json!({
+                                "system_voice": [
+                                    {
+                                        "voice_id": "Chinese (Mandarin)_News_Anchor",
+                                        "voice_name": "News Anchor",
+                                        "description": ["Broadcast Mandarin voice", "Clear articulation"],
+                                        "created_time": "1970-01-01"
+                                    },
+                                    {
+                                        "voice_id": "English_expressive_narrator",
+                                        "voice_name": "Expressive Narrator",
+                                        "description": [],
+                                        "created_time": "1970-01-01"
+                                    }
+                                ],
+                                "base_resp": { "status_code": 0, "status_msg": "success" }
+                            }))
+                            .into_response();
+                        }
+                        Json(json!({
+                            "system_voice": [
+                                {
+                                    "voice_id": "Chinese (Mandarin)_Reliable_Executive",
+                                    "voice_name": "Steady Executive",
+                                    "description": ["Calm executive tone"],
+                                    "created_time": "1970-01-01"
+                                }
+                            ],
+                            "voice_cloning": [
+                                {
+                                    "voice_id": "clone_voice_1",
+                                    "description": [],
+                                    "created_time": "2026-01-15"
+                                }
+                            ],
+                            "voice_generation": [
+                                {
+                                    "voice_id": "ttv_voice_1",
+                                    "voice_name": "Designed Voice",
+                                    "description": "Warm storyteller",
+                                    "created_time": "2026-02-01"
+                                }
+                            ],
+                            "base_resp": { "status_code": 0, "status_msg": "success" }
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/paas/v4/voice/list",
+                get({
+                    move |req: Request| async move {
+                        let q = req.uri().query().map(String::from);
+                        rec_glm.lock().unwrap().push((
+                            "glm".to_string(),
+                            RecordedReq {
+                                query: q,
+                                body: Vec::new(),
+                            },
+                        ));
+                        Json(json!({
+                            "voice_list": [
+                                {
+                                    "voice": "tongtong",
+                                    "voice_name": "彤彤",
+                                    "voice_type": "OFFICIAL",
+                                    "download_url": "https://cdn.bigmodel.cn/tongtong.wav",
+                                    "create_time": "2025-01-01 00:00:00"
+                                },
+                                {
+                                    "voice": "voice_clone_001",
+                                    "voice_name": "小晴",
+                                    "voice_type": "PRIVATE",
+                                    "download_url": "https://cdn.bigmodel.cn/xiaoqing.mp3",
+                                    "create_time": "2026-03-10 12:30:00"
+                                }
+                            ]
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let (mock_url, task) = spawn_mock(mock).await;
+        let (_d, mut app, token) = setup_hub(false);
+        app.upstream_override = Some(mock_url);
+        let router = gateway::router(app);
+
+        // 1. MiniMax all voices with GroupId preserved and unified params stripped from upstream query
+        let r_mm_all = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/u/v1/voices?provider=minimax&GroupId=g1")
+                    .header("host", "127.0.0.1:4319")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mm_all.status(), 200);
+        let v_mm_all: Value =
+            serde_json::from_slice(&to_bytes(r_mm_all.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(v_mm_all["provider"], "minimax");
+        assert_eq!(v_mm_all["vendor"], "minimax");
+        let mm_voices = v_mm_all["voices"].as_array().unwrap();
+        assert_eq!(mm_voices.len(), 3);
+        assert_eq!(
+            mm_voices[0],
+            json!({
+                "id": "Chinese (Mandarin)_Reliable_Executive",
+                "name": "Steady Executive",
+                "type": "system",
+                "description": "Calm executive tone",
+                "created_at": "1970-01-01",
+                "preview_url": null
+            })
+        );
+        assert_eq!(
+            mm_voices[1],
+            json!({
+                "id": "clone_voice_1",
+                "name": "clone_voice_1",
+                "type": "cloned",
+                "description": null,
+                "created_at": "2026-01-15",
+                "preview_url": null
+            })
+        );
+        assert_eq!(
+            mm_voices[2],
+            json!({
+                "id": "ttv_voice_1",
+                "name": "Designed Voice",
+                "type": "generated",
+                "description": "Warm storyteller",
+                "created_at": "2026-02-01",
+                "preview_url": null
+            })
+        );
+
+        // 2. MiniMax via x-loom-provider header + type=system + name=anchor
+        let r_mm_sys = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/u/v1/voices?type=system&name=anchor")
+                    .header("host", "127.0.0.1:4319")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("x-loom-provider", "minimax")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mm_sys.status(), 200);
+        let v_mm_sys: Value =
+            serde_json::from_slice(&to_bytes(r_mm_sys.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let sys_voices = v_mm_sys["voices"].as_array().unwrap();
+        assert_eq!(sys_voices.len(), 1);
+        assert_eq!(sys_voices[0]["id"], "Chinese (Mandarin)_News_Anchor");
+        assert_eq!(
+            sys_voices[0]["description"],
+            "Broadcast Mandarin voice\nClear articulation"
+        );
+
+        // 3. MiniMax base_resp 2049 -> 401 UPSTREAM_MINIMAX_2049
+        let r_mm_err = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/u/v1/voices?provider=minimax&trigger=2049")
+                    .header("host", "127.0.0.1:4319")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mm_err.status(), 401);
+        let v_mm_err: Value =
+            serde_json::from_slice(&to_bytes(r_mm_err.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(v_mm_err["error"]["code"], "UPSTREAM_MINIMAX_2049");
+
+        // 4. GLM PaaS v4 with type=cloned and non-ASCII name=小晴
+        let r_glm = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/u/v1/voices?provider=glm&type=cloned&name=%E5%B0%8F%E6%99%B4")
+                    .header("host", "127.0.0.1:4319")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_glm.status(), 200);
+        let v_glm: Value =
+            serde_json::from_slice(&to_bytes(r_glm.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(v_glm["provider"], "glm");
+        assert_eq!(v_glm["vendor"], "glm");
+        let glm_voices = v_glm["voices"].as_array().unwrap();
+        assert_eq!(glm_voices.len(), 2);
+        assert_eq!(glm_voices[0]["type"], "system");
+        assert_eq!(
+            glm_voices[1],
+            json!({
+                "id": "voice_clone_001",
+                "name": "小晴",
+                "type": "cloned",
+                "description": null,
+                "created_at": "2026-03-10 12:30:00",
+                "preview_url": "https://cdn.bigmodel.cn/xiaoqing.mp3"
+            })
+        );
+
+        // Verify recorded upstream queries & bodies
+        {
+            let log = recorded.lock().unwrap();
+            assert_eq!(log[0].0, "minimax");
+            assert_eq!(log[0].1.query.as_deref(), Some("GroupId=g1"));
+            let mm_body_0: Value = serde_json::from_slice(&log[0].1.body).unwrap();
+            assert_eq!(mm_body_0, json!({ "voice_type": "all" }));
+
+            assert_eq!(log[1].0, "minimax");
+            assert_eq!(log[1].1.query, None);
+            let mm_body_1: Value = serde_json::from_slice(&log[1].1.body).unwrap();
+            assert_eq!(mm_body_1, json!({ "voice_type": "system" }));
+
+            assert_eq!(log[3].0, "glm");
+            assert_eq!(
+                log[3].1.query.as_deref(),
+                Some("voice_type=PRIVATE&voice_name=%E5%B0%8F%E6%99%B4")
+            );
+        }
+
+        // 5. Validation & unsupported-provider errors
+        let check_err = |uri: &'static str,
+                         header_prov: Option<&'static str>,
+                         expected_status: u16,
+                         expected_code: &'static str| {
+            let router = router.clone();
+            let token = token.clone();
+            async move {
+                let mut builder = Request::builder()
+                    .uri(uri)
+                    .header("host", "127.0.0.1:4319")
+                    .header("authorization", format!("Bearer {token}"));
+                if let Some(hp) = header_prov {
+                    builder = builder.header("x-loom-provider", hp);
+                }
+                let resp = router
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), expected_status, "uri={uri}");
+                let v: Value =
+                    serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                assert_eq!(v["error"]["code"], expected_code, "uri={uri}");
+            }
+        };
+
+        check_err("/u/v1/voices", None, 400, "PROVIDER_REQUIRED").await;
+        check_err(
+            "/u/v1/voices?provider=minimax",
+            Some("glm"),
+            400,
+            "PROVIDER_MISMATCH",
+        )
+        .await;
+        check_err(
+            "/u/v1/voices?provider=minimax&type=bogus",
+            None,
+            400,
+            "INVALID_VOICE_TYPE",
+        )
+        .await;
+        check_err(
+            "/u/v1/voices?provider=glm&type=generated",
+            None,
+            400,
+            "INVALID_VOICE_TYPE",
+        )
+        .await;
+        for unsupported in ["glmplan", "openai", "deepseek", "moonshot"] {
+            let uri = format!("/u/v1/voices?provider={unsupported}");
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header("host", "127.0.0.1:4319")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 501, "provider={unsupported}");
+            let v: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(v["error"]["code"], "CAPABILITY_NOT_SUPPORTED");
+        }
 
         task.abort();
     }

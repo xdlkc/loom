@@ -63,7 +63,7 @@ Loom exposes both **byte-for-byte passthrough** routes and a **provider-agnostic
 
 - **Passthrough OpenAI & Vendor Endpoints**: `http://127.0.0.1:4319/v1` (route via `<prefix>/<model>` or `x-loom-provider`) and `http://127.0.0.1:4319/p/<prefix>/v1` (native model IDs) — covers chat, responses, FIM (`/beta/completions`), embeddings, images, speech/transcriptions/realtime WS, files, batches, DeepSeek tools, GLM PaaS v4 tools, MiniMax HTTP/`wss` TTS/video/music, and Moonshot tokenizers/caching.
 - **Native Anthropic Endpoint**: `http://127.0.0.1:4319` (`POST /v1/messages`, `POST /v1/messages/count_tokens`).
-- **Loom Unified Capability Protocol**: `http://127.0.0.1:4319/u/v1` — one consistent schema across OpenAI, DeepSeek, GLM, MiniMax, and Moonshot for `capabilities`, `speech`, `transcriptions`, `images`, `embeddings`, `videos`, self-routing async `tasks/{task_id}`, `music`, `search`, `fetch`, `ocr`, and `tokens`.
+- **Loom Unified Capability Protocol**: `http://127.0.0.1:4319/u/v1` — one consistent schema across OpenAI, DeepSeek, GLM, MiniMax, and Moonshot for `capabilities`, `speech`, `voices`, `transcriptions`, `images`, `embeddings`, `videos`, self-routing async `tasks/{task_id}`, `music`, `search`, `fetch`, `ocr`, and `tokens`.
 
 Full endpoint specifications and vendor support matrices live in [docs/gateway-api.md](docs/gateway-api.md) and [docs/unified-protocol.md](docs/unified-protocol.md).
 

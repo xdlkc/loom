@@ -63,7 +63,7 @@ Loom 同时提供**字节级原样透传**与**跨供应商统一能力协议**�
 
 - **OpenAI 与厂商原生透传**：`http://127.0.0.1:4319/v1`（通过 `<prefix>/<model>` 或 `x-loom-provider` 路由）与 `http://127.0.0.1:4319/p/<prefix>/v1`（原生模型名）——覆盖对话、Responses、FIM（`/beta/completions`）、Embedding、生图、语音合成/识别/Realtime WS、文件、批处理，以及 DeepSeek Tools、GLM PaaS v4 工具、MiniMax HTTP/`wss` TTS/视频/音乐与 Moonshot tokenizer/caching。
 - **Anthropic 原生接口**：`http://127.0.0.1:4319`（`POST /v1/messages`、`POST /v1/messages/count_tokens`）。
-- **Loom 统一能力协议**：`http://127.0.0.1:4319/u/v1`——为 OpenAI、DeepSeek、GLM、MiniMax、Moonshot 提供统一请求与响应规范，涵盖 `capabilities`、`speech`、`transcriptions`、`images`、`embeddings`、`videos`、自路由异步 `tasks/{task_id}`、`music`、`search`、`fetch`、`ocr` 与 `tokens`。
+- **Loom 统一能力协议**：`http://127.0.0.1:4319/u/v1`——为 OpenAI、DeepSeek、GLM、MiniMax、Moonshot 提供统一请求与响应规范，涵盖 `capabilities`、`speech`、`voices`、`transcriptions`、`images`、`embeddings`、`videos`、自路由异步 `tasks/{task_id}`、`music`、`search`、`fetch`、`ocr` 与 `tokens`。
 
 完整端点清单、厂商支持矩阵与错误码见 [docs/gateway-api.md](docs/gateway-api.md) 与 [docs/unified-protocol.md](docs/unified-protocol.md)。
 
