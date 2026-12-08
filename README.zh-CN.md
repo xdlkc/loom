@@ -71,7 +71,8 @@ Loom 同时提供**字节级原样透传**与**跨供应商统一能力协议**�
 
 ## 可观测性与客户端同步
 
-- **本机工作台（`loom console` / `Loom.app`）**：提供新手引导、供应商/模型管理、出站代理设置、延迟/TTFT/缓存统计、脱敏请求详情与本机原生会话回放（SQLite 仅存本机 `0600` 文件）。详见 [docs/observability.md](docs/observability.md)。
+- **本机工作台（`loom console` / `Loom.app`）。** 首次打开进入新手向导，配置好可用模型后默认进入调用概览。可按最近 24 小时、7 天或 30 天比较输入、输出和缓存读取 Token。点击模型明细中的「查看轨迹」，即可查看对应供应商、模型和客户端的请求。顶部导航还可进入模型厂商、客户端同步、出站代理、会话回放和数据保留设置。窄屏使用 Loom 旁的页面选择器。
+- **会话回放。** 从请求详情可打开关联会话，查看对话或时间轴。长会话支持分页，有匹配响应 ID 的事件可打开对应网关请求。字体随工作台在本机加载，脱敏轨迹保存在权限为 `0600` 的本机 SQLite 文件中。[可观测性说明](docs/observability.md)。
 - **客户端同步（`loom sync`）**：自动备份并同步 `pi`、`OpenCode V2` 与 `Claude Code` 配置（含 `tests/pi-thinking.mjs` 验证的各厂商思考档位适配），上游密钥永不写入客户端文件。详见 [docs/gateway-api.md](docs/gateway-api.md) 与 [prototypes/session-workspace/README.md](prototypes/session-workspace/README.md)。
 
 ---

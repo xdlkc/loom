@@ -2,15 +2,16 @@
 
 const $ = (s) => document.querySelector(s);
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const EVENTS_PER_PAGE = 100;
 
 const PAGE_TITLES = {
-  onboarding: '新手引导向导',
-  providers: '模型厂商管理',
-  integrations: '客户端同步与网络',
+  onboarding: '新手向导',
+  providers: '模型厂商',
+  integrations: '客户端与网络',
   overview: '调用概览',
-  requests: '请求追踪记录',
-  sessions: '会话轨迹工作台',
-  settings: '采集与保留设置',
+  requests: '请求追踪',
+  sessions: '会话轨迹',
+  settings: '采集与保留',
 };
 
 const HARNESS_LABELS = {
@@ -27,11 +28,13 @@ const STATUS_LABELS = {
   cancelled: '已取消',
   interrupted: '服务中断',
   inflight: '进行中',
+  unobserved: '未记录',
 };
 
 const state = {
   authenticated: false,
   page: 'onboarding',
+  rangeHours: 24,
   setup: null,
   providerFilter: 'all',
   testResults: {},
@@ -107,7 +110,7 @@ function statusPill(s) {
     ? 'bad'
     : s === 'inflight'
       ? 'pending'
-      : '';
+      : s === 'success' ? '' : 'neutral';
   return pill(STATUS_LABELS[s] || s, cls);
 }
 
@@ -142,11 +145,17 @@ function clearError() {
 
 function showLoginGate() {
   state.authenticated = false;
+  state.generation++;
+  document.body.classList.add('signed-out');
+  $('#title').textContent = '连接本机 Loom 工作台';
+  if ($('#detail').open) $('#detail').close();
+  if ($('#provider-dialog').open) $('#provider-dialog').close();
   $('#login').hidden = false;
   $('#filters').hidden = true;
   $('#quick-sync').hidden = true;
   $('#content').className = 'stage-content';
   $('#content').replaceChildren();
+  $('#runtime-storage').textContent = '';
   updateGatewayPill(null);
 }
 
@@ -168,28 +177,29 @@ async function api(path, options = {}) {
     throw new Error(data.message || data.error || '请求失败');
   }
   state.authenticated = true;
+  document.body.classList.remove('signed-out');
   $('#login').hidden = true;
   return data;
 }
 
 function updateGatewayPill(setup) {
   const box = $('#gateway-pill');
-  const label = $('#gateway-pill-text');
-  if (!setup) {
-    box.className = 'health-pill';
-    label.textContent = '等待登录连接';
-    return;
-  }
-  const gw = setup.gateway || {};
-  const readyCount = setup.ready_model_count || 0;
-  if (gw.healthy) {
-    box.className = 'health-pill ok';
-    label.textContent = `网关运行中 · 127.0.0.1:${gw.port} · ${readyCount} 个可用模型`;
-  } else {
-    box.className = 'health-pill bad';
-    label.textContent = `网关未响应 (127.0.0.1:${gw.port})`;
-  }
-  $('#quick-sync').hidden = readyCount === 0;
+  const gateway = setup?.gateway;
+  const address = gateway ? `127.0.0.1:${gateway.port}` : '—';
+  const status = gateway?.healthy ? `网关运行中 · ${setup.ready_model_count} 个可用模型` : gateway ? '网关未响应' : '等待登录连接';
+  $('#gateway-pill-text').textContent = gateway ? address : status;
+  box.title = status;
+  box.setAttribute('aria-label', status + ' ' + address);
+  box.classList.toggle('offline', !gateway?.healthy);
+  $('#runtime-dot').classList.toggle('offline', !gateway?.healthy);
+  $('#runtime-gateway').textContent = 'Rust Gateway: ' + address;
+  $('#quick-sync').hidden = !setup?.ready_model_count;
+}
+
+function showStorage(settings) {
+  const bytes = (settings.database_bytes / 1048576).toFixed(1);
+  $('#runtime-storage').textContent = `SQLite 本地保留: ${bytes} MB / ${settings.retention_days} 天`;
+  $('#runtime-storage').title = 'Loom v' + settings.version;
 }
 
 async function loadSetup() {
@@ -208,7 +218,7 @@ function qs(v) {
 function filters() {
   const to = Date.now();
   return {
-    from: to - Number($('#range').value) * 3600000,
+    from: to - state.rangeHours * 3600000,
     to,
     provider: $('#provider').value,
     model: $('#model').value,
@@ -223,8 +233,8 @@ function syncFilterOptions(groups) {
   }
   state.groups = [...key.values()];
   for (const [selector, field, title] of [
-    ['#provider', 'provider', '全部供应商'],
-    ['#model', 'model', '全部模型'],
+    ['#provider', 'provider', '全部供应商 (All Providers)'],
+    ['#model', 'model', '全部模型 (All Models)'],
   ]) {
     const select = $(selector);
     const current = select.value;
@@ -239,7 +249,7 @@ function syncFilterOptions(groups) {
 }
 
 function tableEl(headers, rows) {
-  const t = el('table');
+  const t = el('table', 'data-table');
   const head = el('thead');
   const htr = el('tr');
   for (const h of headers) add(htr, el('th', '', h));
@@ -277,6 +287,7 @@ function makeKeyInput(placeholder) {
   const input = el('input');
   input.type = 'password';
   input.placeholder = placeholder;
+  input.setAttribute('aria-label', placeholder);
   input.autocomplete = 'off';
   const eye = btn('显示', 'eye-toggle', () => {
     const hidden = input.type === 'password';
@@ -398,7 +409,7 @@ async function renderOnboarding() {
       el(
         'p',
         '',
-        'Loom 已内置主流厂商地址、协议路由与默认模型。没有某家账号无需填写；所有密钥仅保存在本机 0600 私有目录，绝不回传网络。',
+        '选择你使用的厂商即可。Loom 已填好地址和默认模型，API Key 保存在本机权限为 0600 的私有文件中。',
       ),
     ),
     btn('+ 添加自定义 HTTPS 厂商', 'btn', () => openCustomDialog()),
@@ -989,6 +1000,7 @@ async function renderIntegrations() {
   const proxyInput = el('input');
   proxyInput.type = 'url';
   proxyInput.id = 'proxy-url-input';
+  proxyInput.setAttribute('aria-label', '本机出站代理地址');
   proxyInput.placeholder = '例如：http://127.0.0.1:7890';
   proxyInput.autocomplete = 'off';
 
@@ -1115,168 +1127,184 @@ async function renderIntegrations() {
 
 /* ==================== 4. 流量概览 Overview ==================== */
 
-function tokenChart(series, bucket, f) {
-  if (!series.length || series.every((s) => s.input_tokens == null && s.output_tokens == null)) {
-    return el('div', 'empty', '暂无已返回 usage 的网关调用。客户端发过一次对话后这里会自动绘制 Token 曲线。');
-  }
-  const map = new Map(series.map((s) => [s.timestamp, s]));
-  const points = [];
-  for (let t = Math.floor(f.from / bucket) * bucket; t < f.to; t += bucket) {
-    points.push(map.get(t) || { timestamp: t, input_tokens: 0, output_tokens: 0 });
-  }
-  const svg = svgEl('svg', {
-    viewBox: '0 0 800 260',
-    class: 'chart-svg',
-    role: 'img',
-    'aria-label': '输入与输出 Token 随时间变化曲线',
-  });
-  const max = Math.max(1, ...points.map((s) => Math.max(s.input_tokens || 0, s.output_tokens || 0)));
-  for (let i = 0; i <= 4; i++) {
-    const y = 20 + i * 49;
-    svg.append(
-      svgEl('line', { x1: 58, x2: 780, y1: y, y2: y, class: 'chart-grid' }),
-      svgEl('text', { x: 4, y: y + 4, class: 'chart-label' }, num(max * (1 - i / 4))),
-    );
-  }
-  const xAt = (i) => 58 + (i * 720) / Math.max(1, points.length - 1);
-  const yAt = (n) => 216 - ((n || 0) * 196) / max;
-  for (const [field, lineCls, dotCls, label] of [
-    ['input_tokens', 'chart-line', 'chart-dot-in', '输入'],
-    ['output_tokens', 'chart-line chart-output', 'chart-dot-out', '输出'],
-  ]) {
-    svg.append(
-      svgEl('path', {
-        d: points.map((s, i) => (i ? 'L' : 'M') + xAt(i).toFixed(1) + ' ' + yAt(s[field]).toFixed(1)).join(' '),
-        class: lineCls,
-      }),
-    );
-    points.forEach((s, i) => {
-      const c = svgEl('circle', { cx: xAt(i).toFixed(1), cy: yAt(s[field]).toFixed(1), r: 3, class: dotCls });
-      c.append(svgEl('title', {}, `${dateStr(s.timestamp)} · ${label} ${num(s[field])} Tokens`));
-      svg.append(c);
+// An absent bucket had no requests. A populated bucket with missing usage is unknown.
+function chartBuckets(series, bucketMs, range) {
+  const byTime = new Map(series.map((bucket) => [bucket.timestamp, bucket]));
+  const buckets = [];
+  for (let t = Math.floor(range.from / bucketMs) * bucketMs; t < range.to; t += bucketMs) {
+    buckets.push(byTime.get(t) || {
+      timestamp: t, requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
     });
   }
-  for (const i of [0, Math.floor((points.length - 1) / 2), points.length - 1]) {
-    const pt = points[i];
-    if (!pt) continue;
-    svg.append(
-      svgEl(
-        'text',
-        {
-          x: xAt(i).toFixed(1),
-          y: 248,
-          'text-anchor': i === 0 ? 'start' : i === points.length - 1 ? 'end' : 'middle',
-          class: 'chart-label',
-        },
-        new Date(pt.timestamp).toLocaleString('zh-CN', {
-          month: 'short',
-          day: 'numeric',
-          hour: '2-digit',
-        }),
-      ),
-    );
-  }
-  return svg;
+  return buckets;
 }
 
-async function renderOverview(f) {
-  const v = await api('/api/overview?' + qs(f));
-  syncFilterOptions(v.groups);
-  const s = v.summary;
-  const root = el('div', 'page-stack');
+function totalTokens(metrics) {
+  if (metrics.input_tokens == null && metrics.output_tokens == null) return null;
+  return (metrics.input_tokens ?? 0) + (metrics.output_tokens ?? 0);
+}
 
-  const cards = add(
-    el('div', 'cards'),
-    add(
-      el('div', 'card'),
-      el('small', '', 'Token 总用量'),
-      el(
-        'div',
-        'number',
-        s.input_tokens == null && s.output_tokens == null
-          ? '—'
-          : num((s.input_tokens || 0) + (s.output_tokens || 0)),
-      ),
-      el(
-        'div',
-        'small-note',
-        `输入 ${num(s.input_tokens)} / 输出 ${num(s.output_tokens)} · 已观测 usage ${num(s.usage_observed)}/${num(s.requests)} 次`,
-      ),
-    ),
-    add(
-      el('div', 'card'),
-      el('small', '', '请求数'),
-      el('div', 'number', num(s.requests)),
-      el('div', 'small-note', `成功 ${num(s.success)} · 异常 ${num(s.errors)}`),
-    ),
-    add(
-      el('div', 'card'),
-      el('small', '', 'Token 加权缓存命中率'),
-      el('div', 'number', pct(s.cache_hit_rate)),
-      el('div', 'small-note', `读 ${num(s.cache_read_tokens)} / 写 ${num(s.cache_write_tokens)} · 已观测 ${num(s.cache_observed)} 次`),
-    ),
-    add(
-      el('div', 'card'),
-      el('small', '', '平均首 Token 延迟'),
-      el('div', 'number', ms(s.avg_ttft_ms)),
-      el('div', 'small-note', `请求耗时 P50 ${ms(v.p50_duration_ms)} · P95 ${ms(v.p95_duration_ms)}`),
-    ),
-  );
-  add(root, cards);
+const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 });
+const compactCount = (value) => value == null ? '—' : value < 10000 ? num(value) : compact.format(value);
 
-  const panels = el('div', 'panels');
-  const trendPanel = add(
-    el('section', 'panel'),
-    el('h2', '', 'Token 消耗趋势'),
-    tokenChart(v.series, v.bucket_ms, f),
-    add(
-      el('div', 'legend'),
-      add(el('span', 'legend-item'), el('i', 'legend-swatch in'), el('span', '', '输入 Tokens')),
-      add(el('span', 'legend-item'), el('i', 'legend-swatch out'), el('span', '', '输出 Tokens')),
-    ),
-  );
+// Break a line at an unreported sample instead of drawing a zero or connecting across the gap.
+function pointRuns(values, left, right, top, bottom, maximum) {
+  const runs = [];
+  let run = [];
+  values.forEach((value, i) => {
+    if (value == null) {
+      run = [];
+      return;
+    }
+    if (!run.length) runs.push(run);
+    const x = left + i * (right - left) / Math.max(1, values.length - 1);
+    const y = bottom - (value / maximum) * (bottom - top);
+    run.push([+x.toFixed(2), +y.toFixed(2)]);
+  });
+  return runs;
+}
 
-  const byProvider = new Map();
-  for (const g of v.groups) {
-    const k = g.provider || '未路由';
-    byProvider.set(k, (byProvider.get(k) || 0) + (g.input_tokens || 0) + (g.output_tokens || 0));
+function drawSeries(svg, runs, color, width, fill = null, dashed = false) {
+  for (const run of runs) {
+    if (run.length === 1) {
+      svg.append(svgEl('circle', { cx: run[0][0], cy: run[0][1], r: 2, fill: color }));
+      continue;
+    }
+    const points = run.join(' ');
+    if (fill) {
+      svg.append(svgEl('polygon', {
+        points: `${run[0][0]},120 ${points} ${run[run.length - 1][0]},120`, fill,
+      }));
+    }
+    const line = svgEl('polyline', { points, fill: 'none', stroke: color, 'stroke-width': width });
+    if (dashed) line.setAttribute('stroke-dasharray', '3 3');
+    svg.append(line);
   }
-  const distPanel = add(
-    el('section', 'panel'),
-    el('h2', '', '供应商分布'),
-    byProvider.size
-      ? tableEl(
-          ['供应商', 'Tokens'],
-          [...byProvider].map(([p, n]) => [p, num(n)]),
-        )
-      : el('div', 'empty', '尚无经过 Loom 的网关调用'),
-    el('p', 'small-note', '仅统计经过本机网关的真实调用。缺失 usage 保持未知（—）；厂商余额与历史导入不混入此处。'),
-  );
-  add(panels, trendPanel, distPanel);
-  add(root, panels);
+}
 
-  const modelPanel = add(
-    el('section', 'panel'),
-    el('h2', '', '模型与 Harness 明细'),
-    v.groups.length
-      ? tableEl(
-          ['模型', '供应商 / Harness', '输入 / 输出', '缓存读 / 写', '命中率', '成功 / 请求', '平均首 Token'],
-          v.groups.map((g) => [
-            btn(g.model || '未识别', 'link-btn', () => {
-              $('#model').value = g.model || '';
-              navigate('requests');
-            }),
-            `${g.provider || '未路由'} / ${g.harness}`,
-            `${num(g.input_tokens)} / ${num(g.output_tokens)}`,
-            `${num(g.cache_read_tokens)} / ${num(g.cache_write_tokens)}`,
-            pct(g.cache_hit_rate),
-            `${num(g.success)} / ${num(g.requests)}`,
-            ms(g.avg_ttft_ms),
-          ]),
-        )
-      : el('div', 'empty', '等待首次调用'),
-  );
-  add(root, modelPanel);
+function tokenChart(buckets, bucketMs) {
+  const fields = [
+    ['input_tokens', 'var(--c-blue)', 1.8, 'rgba(72,143,214,0.18)'],
+    ['output_tokens', 'var(--c-yellow)', 1.6, 'rgba(230,193,71,0.15)'],
+    ['cache_read_tokens', 'var(--accent)', 1.5, null],
+  ];
+  const observed = fields.filter(([key]) => buckets.some((b) => b.requests && b[key] != null));
+  if (!observed.length) return el('div', 'empty', '当前时间段暂无已报告的 Token 用量');
+  const chart = svgEl('svg', {
+    class: 'chart-svg', role: 'img',
+    'aria-label': '各时间段的输入 Token、输出 Token 和缓存读取 Token，缺失的用量留空',
+  });
+  const plot = svgEl('svg', { width: '100%', height: '100%', viewBox: '0 0 700 160', preserveAspectRatio: 'none' });
+  chart.append(plot);
+  const max = Math.max(1, ...buckets.flatMap((b) => observed.map(([key]) => b[key] ?? 0)));
+  for (let i = 0; i < 3; i++) {
+    const y = 20 + 50 * i;
+    plot.append(svgEl('line', { x1: 40, x2: 690, y1: y, y2: y, stroke: 'var(--rule-subtle)' }));
+    chart.append(svgEl('text', { x: '4.6%', y: y + 3, 'text-anchor': 'end', class: 'axis-label value-tick' },
+      compactCount(Math.round(max * (1 - i / 2)))));
+  }
+  for (const [key, color, width, fill] of observed) {
+    drawSeries(plot, pointRuns(buckets.map((b) => b[key]), 40, 670, 20, 120, max), color, width, fill, key === 'cache_read_tokens');
+  }
+  const format = new Intl.DateTimeFormat('zh-CN', bucketMs >= 86400000
+    ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false });
+  const last = buckets.length - 1;
+  for (const [tick, i] of [...new Set(Array.from({ length: 7 }, (_, n) => Math.round(n * last / 6)))].entries()) {
+    const x = 40 + (i / Math.max(last, 1)) * 630;
+    chart.append(svgEl('text', { x: x / 7 + '%', y: 146, class: tick % 2 ? 'axis-label minor-tick' : 'axis-label' },
+      i === last ? '现在' : format.format(buckets[i].timestamp)));
+  }
+  const step = 630 / Math.max(last, 1);
+  buckets.forEach((b, i) => {
+    const hit = svgEl('rect', { x: 40 + step * (i - .5), y: 20, width: step, height: 100, fill: 'transparent' });
+    hit.append(svgEl('title', {}, `${dateStr(b.timestamp)} · 输入 ${num(b.input_tokens)} / 输出 ${num(b.output_tokens)} / 缓存读取 ${num(b.cache_read_tokens)} Tokens`));
+    plot.append(hit);
+  });
+  return chart;
+}
+
+function fillMetric(card, value, badge, description, samples) {
+  card.querySelector('.metric-value').textContent = value;
+  card.querySelector('.metric-badge').textContent = badge;
+  card.title = description;
+  card.append(el('span', 'visually-hidden', description));
+  const spark = card.querySelector('.sparkline-svg');
+  drawSeries(spark, pointRuns(samples, 2, 74, 3, 22, Math.max(1, ...samples.map((v) => v ?? 0))), 'currentColor', 1.8);
+}
+
+function renderProviderShares(root, groups) {
+  const providers = new Map();
+  for (const group of groups) {
+    const key = group.provider || '未路由';
+    const count = totalTokens(group);
+    if (!providers.has(key)) providers.set(key, null);
+    if (count != null) providers.set(key, (providers.get(key) ?? 0) + count);
+  }
+  const sorted = [...providers].sort((a, b) => (b[1] ?? -1) - (a[1] ?? -1));
+  const total = sorted.reduce((sum, [, count]) => sum + (count ?? 0), 0);
+  root.querySelector('.provider-count').textContent = `${num(providers.size)} 个活跃端点`;
+  const list = root.querySelector('.provider-list');
+  if (!sorted.length) list.append(el('div', 'empty', '暂无供应商调用记录'));
+  for (const [provider, count] of sorted) {
+    const share = count != null && total > 0 ? count / total : null;
+    const bar = el('progress', 'provider-bar');
+    bar.max = 1;
+    bar.value = share ?? 0;
+    bar.setAttribute('aria-hidden', 'true');
+    const name = el('span', 'provider-name', provider);
+    name.title = provider;
+    list.append(add(el('div', 'provider-row'), name, bar, el('span', 'provider-amount', compactCount(count)),
+      el('span', 'provider-share', share == null ? '—' : Math.round(share * 100) + '%')));
+  }
+}
+
+async function renderOverview(range) {
+  const data = await api('/api/overview?' + qs(range));
+  syncFilterOptions(data.groups);
+  const s = data.summary;
+  const root = $('#overview-template').content.cloneNode(true);
+  const buckets = chartBuckets(data.series, data.bucket_ms, range);
+  const cards = root.querySelectorAll('.metric-card');
+  const series = (key) => buckets.map((b) => b[key] ?? null);
+  fillMetric(cards[0], compactCount(totalTokens(s)), `已观测 ${num(s.usage_observed)}/${num(s.requests)}`,
+    `输入 ${num(s.input_tokens)} / 输出 ${num(s.output_tokens)} Tokens`,
+    totalTokens(s) == null ? [] : buckets.map(totalTokens));
+  fillMetric(cards[1], num(s.requests), `成功 ${num(s.success)}`, `成功 ${num(s.success)} · 异常 ${num(s.errors)}`,
+    s.requests ? series('requests') : []);
+  fillMetric(cards[2], pct(s.cache_hit_rate), `已观测 ${num(s.cache_observed)} 次`,
+    `缓存读取 ${num(s.cache_read_tokens)} / 写入 ${num(s.cache_write_tokens)} Tokens`, series('cache_hit_rate'));
+  fillMetric(cards[3], ms(s.avg_ttft_ms), `耗时 P50 ${ms(data.p50_duration_ms)}`,
+    `请求总耗时 P50 ${ms(data.p50_duration_ms)} · P95 ${ms(data.p95_duration_ms)}`, series('avg_ttft_ms'));
+  root.querySelector('.chart-container').append(tokenChart(buckets, data.bucket_ms));
+  renderProviderShares(root, data.groups);
+
+  const body = root.querySelector('tbody');
+  for (const g of data.groups) {
+    const tagClass = { pi: 'pi', opencode2: 'opencode', 'claude-code': 'claude-code' }[g.harness] || '';
+    const link = btn(g.provider && g.model ? '查看轨迹 ↗' : '查看相关请求 ↗', 'link-mono', () => {
+      $('#provider').value = g.provider || '';
+      $('#model').value = g.model || '';
+      $('#harness').value = g.harness || '';
+      navigate('requests');
+    });
+    const row = el('tr');
+    const model = el('td', '', g.model || '未识别');
+    model.title = g.provider || '未路由';
+    const requests = el('td', '', num(g.requests));
+    requests.title = `成功 ${num(g.success)} · 异常 ${num(g.errors)}`;
+    const cache = el('td', 'cache-rate', pct(g.cache_hit_rate));
+    cache.title = `缓存读取 ${num(g.cache_read_tokens)} / 写入 ${num(g.cache_write_tokens)} Tokens`;
+    const latency = el('td', '', ms(g.avg_duration_ms));
+    latency.title = `平均首 Token 延迟 ${ms(g.avg_ttft_ms)}`;
+    body.append(add(row, add(el('td'), el('span', 'harness-tag ' + tagClass, HARNESS_LABELS[g.harness] || g.harness)),
+      model, requests, el('td', '', `${compactCount(g.input_tokens)} / ${compactCount(g.output_tokens)}`),
+      cache, latency, add(el('td', 'align-end'), link)));
+  }
+  if (!data.groups.length) {
+    const cell = el('td', 'empty', '当前筛选条件下暂无网关请求');
+    cell.colSpan = 7;
+    body.append(add(el('tr'), cell));
+  }
   return root;
 }
 
@@ -1351,8 +1379,7 @@ async function openRequestDetail(id) {
         root,
         btn('跳转到所属会话轨迹 →', 'btn btn-primary btn-sm', () => {
           $('#detail').close();
-          state.selectedSessionId = r.session;
-          navigate('sessions');
+          openSession(r.session, r.harness);
         }),
       );
     }
@@ -1387,12 +1414,13 @@ async function openRequestDetail(id) {
 
 async function renderRequests(f) {
   const v = await api('/api/requests?' + qs({ ...f, offset: state.offset }));
-  const panel = el('section', 'panel');
+  const panel = el('section', 'table-panel');
   add(
     panel,
-    el('h2', '', `请求追踪 · 共 ${num(v.total)} 条`),
+    add(el('div', 'table-header-wrap'), el('h2', 'panel-title', '请求追踪'),
+      el('span', 'provider-count', `共 ${num(v.total)} 条`)),
     v.items.length
-      ? tableEl(
+      ? add(el('div', 'table-scroll'), tableEl(
           ['时间', '模型', '供应商', 'Harness', '状态', '输入 / 输出', '耗时', '所属会话'],
           v.items.map((r) => [
             dateStr(r.started),
@@ -1403,13 +1431,10 @@ async function renderRequests(f) {
             `${num(r.input)} / ${num(r.output)}`,
             ms(r.duration_ms),
             r.session
-              ? btn('打开轨迹 →', 'link-btn', () => {
-                  state.selectedSessionId = r.session;
-                  navigate('sessions');
-                })
+              ? btn('打开轨迹 →', 'link-btn', () => openSession(r.session, r.harness))
               : el('span', 'small-note', '未关联'),
           ]),
-        )
+        ))
       : el('div', 'empty', '当前筛选条件下暂无网关请求'),
     paginationEl(state.offset, v.total, 50, (next) => {
       state.offset = next;
@@ -1420,6 +1445,14 @@ async function renderRequests(f) {
 }
 
 /* ==================== 6. 三栏会话轨迹工作台 Sessions ==================== */
+
+function openSession(id, harness) {
+  state.sessionHarness = harness || '';
+  state.sessionSearch = id.slice(id.indexOf(':') + 1);
+  state.sessionOffset = 0;
+  state.selectedSessionId = id;
+  navigate('sessions');
+}
 
 function extractReadablePayload(v) {
   if (!v) return '';
@@ -1464,10 +1497,9 @@ function extractReadablePayload(v) {
 function buildSessionSteps(detail) {
   const events = detail.events || [];
   const requests = detail.requests || [];
-  const reqByResp = new Map();
-  let reqCursor = 0;
+  const byResponse = new Map();
   for (const r of requests) {
-    if (r.id) reqByResp.set(r.id, r);
+    if (r.response_id) byResponse.set(r.response_id, byResponse.has(r.response_id) ? null : r);
   }
 
   if (!events.length && requests.length) {
@@ -1500,10 +1532,7 @@ function buildSessionSteps(detail) {
             x.type,
           ),
         ));
-    let linkedRequest = null;
-    if ((role === 'assistant' || e.kind === 'assistant') && reqCursor < requests.length) {
-      linkedRequest = requests[reqCursor++];
-    }
+    const linkedRequest = byResponse.get(e.response_id);
     const title =
       role === 'user'
         ? '用户输入'
@@ -1514,12 +1543,12 @@ function buildSessionSteps(detail) {
             : `事件 · ${e.kind}`;
 
     return {
-      index: i + 1,
+      index: detail.offset + i + 1,
       kind: hasTool ? 'tool' : role === 'user' ? 'user' : 'model',
       title,
       role,
       timestamp: e.timestamp,
-      status: e.kind === 'import_error' ? 'failed' : linkedRequest?.status || 'success',
+      status: e.kind === 'import_error' ? 'failed' : linkedRequest?.status || 'unobserved',
       model: linkedRequest?.model || null,
       text,
       requestId: linkedRequest?.id || null,
@@ -1663,7 +1692,7 @@ function renderSessionWorkspace() {
   const s = detail.session;
   const steps = state.sessionSteps;
   const currentIdx = Math.min(
-    Math.max(0, state.sessionStepSelection[s.id] ?? 0),
+    Math.max(0, (state.sessionStepSelection[s.id] ?? 0) - detail.offset),
     Math.max(0, steps.length - 1),
   );
   const activeStep = steps[currentIdx] || null;
@@ -1678,7 +1707,7 @@ function renderSessionWorkspace() {
     ),
     add(
       el('div', 'vendor-meta'),
-      pill(`${steps.length} 步骤`, 'neutral'),
+      pill(`${detail.total_events || steps.length} 步骤`, 'neutral'),
       pill(`${detail.requests.length} 个网关请求`, ''),
     ),
   );
@@ -1706,9 +1735,11 @@ function renderSessionWorkspace() {
       const st = steps[i];
       const isSelected = i === currentIdx;
       const card = el(
-        'article',
+        'button',
         `step-card ${isSelected ? 'selected' : ''} ${st.status === 'failed' ? 'is-error' : ''}`,
       );
+      card.type = 'button';
+      card.setAttribute('aria-pressed', String(isSelected));
       card.dataset.stepIndex = String(i);
       const sHead = add(
         el('div', 'step-head'),
@@ -1730,7 +1761,7 @@ function renderSessionWorkspace() {
       const body = el('div', 'step-body-text', st.text || '（无正文内容，见右侧原始事件）');
       add(card, sHead, body);
       card.addEventListener('click', () => {
-        state.sessionStepSelection[s.id] = i;
+        state.sessionStepSelection[s.id] = detail.offset + i;
         refreshSessionViewOnly();
       });
       add(scroll, card);
@@ -1742,9 +1773,12 @@ function renderSessionWorkspace() {
     const wf = el('div', 'waterfall-list');
     for (let i = 0; i < steps.length; i++) {
       const st = steps[i];
-      const item = el('div', `waterfall-item ${i === currentIdx ? 'selected' : ''}`);
+      const item = el('button', `waterfall-item ${i === currentIdx ? 'selected' : ''}`);
+      item.type = 'button';
+      item.setAttribute('aria-pressed', String(i === currentIdx));
+      item.dataset.stepIndex = String(i);
       item.addEventListener('click', () => {
-        state.sessionStepSelection[s.id] = i;
+        state.sessionStepSelection[s.id] = detail.offset + i;
         refreshSessionViewOnly();
       });
       add(
@@ -1761,7 +1795,16 @@ function renderSessionWorkspace() {
       wf,
     );
   }
+  if (!steps.length) scroll.append(el('div', 'empty', '此会话尚无可回放的事件'));
   add(canvas, cHead, tabs, scroll);
+  if (detail.total_events > EVENTS_PER_PAGE) {
+    const pages = paginationEl(detail.offset, detail.total_events, EVENTS_PER_PAGE, (next) => {
+      state.sessionStepSelection[s.id] = next;
+      refresh();
+    });
+    pages.setAttribute('aria-label', '会话事件分页');
+    canvas.append(pages);
+  }
   add(shell, canvas);
 
   // Right Pane: Step Inspector
@@ -1776,13 +1819,13 @@ function renderSessionWorkspace() {
         el('div', 'provider-actions'),
         btn('←', 'btn btn-sm', () => {
           if (currentIdx > 0) {
-            state.sessionStepSelection[s.id] = currentIdx - 1;
+            state.sessionStepSelection[s.id] = detail.offset + currentIdx - 1;
             refreshSessionViewOnly();
           }
         }),
         btn('→', 'btn btn-sm', () => {
           if (currentIdx < steps.length - 1) {
-            state.sessionStepSelection[s.id] = currentIdx + 1;
+            state.sessionStepSelection[s.id] = detail.offset + currentIdx + 1;
             refreshSessionViewOnly();
           }
         }),
@@ -1846,12 +1889,20 @@ function renderSessionWorkspace() {
 
 function refreshSessionViewOnly() {
   if (state.page !== 'sessions') return;
-  const content = $('#content');
-  content.className = 'stage-content sessions-mode';
-  content.replaceChildren(renderSessionWorkspace());
+  const positions = ['.session-list', '.session-scroll', '.inspector-body']
+    .map((selector) => [selector, $(selector)?.scrollTop || 0]);
+  const focus = document.activeElement;
+  const step = focus?.dataset.stepIndex;
+  const label = focus?.textContent;
+  const tab = focus?.classList.contains('tab-btn');
+  $('#content').replaceChildren(renderSessionWorkspace());
+  for (const [selector, top] of positions) $(selector)?.scrollTo(0, top);
+  if (step != null) $(`[data-step-index="${step}"]`)?.focus({ preventScroll: true });
+  if (tab) [...document.querySelectorAll('.tab-btn')].find((b) => b.textContent === label)?.focus({ preventScroll: true });
 }
 
 async function renderSessions() {
+  const generation = state.generation;
   const list = await api(
     '/api/sessions?' +
       qs({
@@ -1860,25 +1911,16 @@ async function renderSessions() {
         offset: state.sessionOffset,
       }),
   );
+  if (generation !== state.generation) return;
+  const selected = list.items.find((s) => s.id === state.selectedSessionId) || list.items[0];
+  const lastStep = selected ? Math.min(state.sessionStepSelection[selected.id] ?? 0, Math.max(0, selected.events - 1)) : 0;
+  const offset = Math.floor(lastStep / EVENTS_PER_PAGE) * EVENTS_PER_PAGE;
+  const detail = selected ? await api('/api/sessions/' + encodeURIComponent(selected.id) + '?offset=' + offset) : null;
+  if (generation !== state.generation) return;
   state.sessionListData = list;
-  if (list.items.length) {
-    const exists = list.items.some((s) => s.id === state.selectedSessionId);
-    if (!exists) {
-      state.selectedSessionId = list.items[0].id;
-    }
-  } else {
-    state.selectedSessionId = null;
-    state.sessionDetailData = null;
-    state.sessionSteps = [];
-  }
-
-  if (state.selectedSessionId) {
-    const detail = await api(
-      '/api/sessions/' + encodeURIComponent(state.selectedSessionId) + '?offset=0',
-    );
-    state.sessionDetailData = detail;
-    state.sessionSteps = buildSessionSteps(detail);
-  }
+  state.selectedSessionId = selected?.id || null;
+  state.sessionDetailData = detail;
+  state.sessionSteps = detail ? buildSessionSteps(detail) : [];
   return renderSessionWorkspace();
 }
 
@@ -1886,22 +1928,26 @@ async function renderSessions() {
 
 async function renderSettings() {
   const v = await api('/api/settings');
-  $('#version').textContent = 'v' + v.version;
+  showStorage(v);
   const panel = el('section', 'panel settings-card');
   const bodyCb = el('input');
   bodyCb.type = 'checkbox';
+  bodyCb.setAttribute('aria-label', '保存完整请求 / 响应正文');
   bodyCb.checked = v.capture_bodies;
   const nativeCb = el('input');
   nativeCb.type = 'checkbox';
+  nativeCb.setAttribute('aria-label', '自动导入客户端原生会话');
   nativeCb.checked = v.import_sessions;
   const daysInput = el('input');
   daysInput.type = 'number';
+  daysInput.required = true;
   daysInput.min = '1';
   daysInput.max = '3650';
   daysInput.value = v.retention_days;
   daysInput.setAttribute('aria-label', '保留天数');
 
   const saveBtn = btn('保存设置', 'btn btn-primary', async () => {
+    if (!daysInput.reportValidity()) return;
     try {
       await api('/api/settings', {
         method: 'POST',
@@ -1912,6 +1958,7 @@ async function renderSettings() {
         }),
       });
       toast('采集与保留设置已保存');
+      await refresh();
     } catch (err) {
       showError(err);
     }
@@ -1987,7 +2034,7 @@ async function refresh() {
   $('#filters').hidden = !showTopFilters;
 
   try {
-    if (showTopFilters && !state.groups.length) {
+    if (state.page === 'requests' && !state.groups.length) {
       const ov = await api('/api/overview?' + qs(filters()));
       syncFilterOptions(ov.groups);
     }
@@ -2004,9 +2051,14 @@ async function refresh() {
     if (generation !== state.generation) return;
 
     const content = $('#content');
+    const search = document.activeElement?.id === 'session-search' ? document.activeElement : null;
     content.className = state.page === 'sessions' ? 'stage-content sessions-mode' : 'stage-content';
     content.replaceChildren(node);
-    $('#updated').textContent = '更新于 ' + timeOnly(Date.now());
+    if (search && state.page === 'sessions') {
+      $('#session-search').focus({ preventScroll: true });
+      $('#session-search').setSelectionRange(search.selectionStart, search.selectionEnd);
+    }
+    $('#refresh').title = '刷新本机数据 · 更新于 ' + timeOnly(Date.now());
   } catch (err) {
     if (generation === state.generation) {
       showError(err);
@@ -2014,14 +2066,27 @@ async function refresh() {
   }
 }
 
-function navigate(page) {
-  state.page = PAGE_TITLES[page] ? page : 'onboarding';
+function navigate(page, replace = false) {
+  if (!state.authenticated) return;
+  if (page !== state.page) {
+    $('#content').replaceChildren();
+    window.scrollTo(0, 0);
+  }
+  state.page = Object.hasOwn(PAGE_TITLES, page) ? page : 'onboarding';
   state.offset = 0;
   $('#title').textContent = PAGE_TITLES[state.page];
-  document.querySelectorAll('.rail-btn[data-page]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.page === state.page);
+  document.title = PAGE_TITLES[state.page] + ' · Loom';
+  $('#page-select').value = state.page;
+  document.querySelectorAll('.nav-item').forEach((a) => {
+    const active = a.hash === '#' + state.page;
+    a.classList.toggle('active', active);
+    if (active) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
   });
-  history.replaceState(null, '', '#' + state.page);
+  if (location.hash !== '#' + state.page) {
+    if (replace) history.replaceState(null, '', '#' + state.page);
+    else history.pushState(null, '', '#' + state.page);
+  }
   refresh();
 }
 
@@ -2032,17 +2097,28 @@ function parseHashTarget() {
     const params = new URLSearchParams(raw);
     return { ticket: params.get('ticket'), page: params.get('page') };
   }
-  return { ticket: null, page: PAGE_TITLES[raw] ? raw : null };
+  return { ticket: null, page: Object.hasOwn(PAGE_TITLES, raw) ? raw : null };
 }
 
-document.querySelectorAll('.rail-btn[data-page]').forEach((b) => {
-  b.addEventListener('click', () => navigate(b.dataset.page));
+document.querySelectorAll('.nav-item').forEach((a) => {
+  $('#page-select').add(new Option(a.textContent, a.hash.slice(1)));
 });
+$('#page-select').addEventListener('change', (event) => navigate(event.target.value));
+$('#runtime-console').textContent = 'Web Dashboard: ' + location.host;
 
-$('#refresh').addEventListener('click', refresh);
+$('#refresh').addEventListener('click', async () => {
+  try {
+    if (!['onboarding', 'providers', 'integrations'].includes(state.page)) await loadSetup();
+    if (state.page !== 'settings') showStorage(await api('/api/settings'));
+    await refresh();
+  } catch (err) {
+    showError(err);
+  }
+});
 $('#close-detail').addEventListener('click', () => $('#detail').close());
 $('#close-provider-dialog').addEventListener('click', () => $('#provider-dialog').close());
 $('#cancel-provider-dialog').addEventListener('click', () => $('#provider-dialog').close());
+$('#provider-dialog').addEventListener('close', () => { $('#cf-key').value = ''; });
 $('#copy-console-cmd').addEventListener('click', () => copyText('loom console', '已复制登录命令'));
 
 $('#quick-sync').addEventListener('click', async () => {
@@ -2081,7 +2157,6 @@ $('#custom-provider-form').addEventListener('submit', async (ev) => {
     });
     $('#provider-dialog').close();
     toast(saved.sync_warning || '自定义厂商已保存并同步客户端');
-    state.page = 'providers';
     navigate('providers');
   } catch (err) {
     errBox.textContent = err.message || '保存失败';
@@ -2091,7 +2166,19 @@ $('#custom-provider-form').addEventListener('submit', async (ev) => {
   }
 });
 
-for (const id of ['range', 'provider', 'model', 'harness']) {
+for (const button of document.querySelectorAll('[data-range]')) {
+  button.addEventListener('click', () => {
+    state.rangeHours = Number(button.dataset.range);
+    document.querySelectorAll('[data-range]').forEach((other) => {
+      other.classList.toggle('active', other === button);
+      other.setAttribute('aria-pressed', String(other === button));
+    });
+    state.offset = 0;
+    refresh();
+  });
+}
+
+for (const id of ['provider', 'model', 'harness']) {
   $('#' + id).addEventListener('change', () => {
     state.offset = 0;
     refresh();
@@ -2099,14 +2186,16 @@ for (const id of ['range', 'provider', 'model', 'harness']) {
 }
 
 window.addEventListener('hashchange', () => {
-  const { page } = parseHashTarget();
-  if (page && page !== state.page) {
-    navigate(page);
+  const target = parseHashTarget();
+  if (target.ticket) {
+    openWorkspace(target);
+  } else if (target.page && target.page !== state.page) {
+    navigate(target.page);
   }
 });
 
 window.addEventListener('keydown', (e) => {
-  if (e.target && e.target.matches('input,textarea,select')) return;
+  if (document.querySelector('dialog[open]') || e.target?.matches('input,textarea,select')) return;
   if (state.page === 'sessions' && e.key === '/') {
     e.preventDefault();
     $('#session-search')?.focus();
@@ -2118,15 +2207,15 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     const cur = state.sessionStepSelection[detail.session.id] ?? 0;
     const next = e.key === 'ArrowDown' ? cur + 1 : cur - 1;
-    if (next >= 0 && next < steps.length) {
+    if (next >= detail.offset && next < detail.offset + steps.length) {
       state.sessionStepSelection[detail.session.id] = next;
       refreshSessionViewOnly();
+      $(`[data-step-index="${next - detail.offset}"]`)?.focus();
     }
   }
 });
 
-(async () => {
-  const { ticket, page } = parseHashTarget();
+async function openWorkspace({ ticket, page }) {
   if (ticket) {
     history.replaceState(null, '', location.pathname);
     try {
@@ -2141,14 +2230,15 @@ window.addEventListener('keydown', (e) => {
   }
   try {
     const setup = await loadSetup();
-    const target = page && PAGE_TITLES[page] ? page : setup.needs_setup ? 'onboarding' : 'overview';
-    navigate(target);
+    const target = Object.hasOwn(PAGE_TITLES, page) ? page : setup.needs_setup ? 'onboarding' : 'overview';
+    navigate(target, true);
+    if (target !== 'settings') showStorage(await api('/api/settings'));
   } catch (err) {
-    if (state.authenticated) {
-      showError(err);
-    }
+    if ($('#login').hidden) showError(err);
   }
-})();
+}
+
+openWorkspace(parseHashTarget());
 
 setInterval(() => {
   if (

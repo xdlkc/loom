@@ -736,8 +736,17 @@ impl Store {
             })?;
         let mut q=c.prepare("SELECT id,parent,ts,kind,payload,response_id FROM events WHERE session=?1 ORDER BY ts,ordinal,id LIMIT 100 OFFSET ?2")?;
         let events=q.query_map(params![id,offset.min(1000000)],|r|Ok(json!({"id":r.get::<_,String>(0)?,"parent":r.get::<_,Option<String>>(1)?,"timestamp":r.get::<_,i64>(2)?,"kind":r.get::<_,String>(3)?,"payload":serde_json::from_str::<Value>(&r.get::<_,String>(4)?).unwrap_or(Value::Null),"response_id":r.get::<_,Option<String>>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
-        let mut q=c.prepare("SELECT id,started,model,status,input,output,cache_read,cache_write FROM requests WHERE session=?1 ORDER BY started,id")?;
-        let requests=q.query_map([id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"started":r.get::<_,i64>(1)?,"model":r.get::<_,Option<String>>(2)?,"status":r.get::<_,String>(3)?,"input":r.get::<_,Option<i64>>(4)?,"output":r.get::<_,Option<i64>>(5)?,"cache_read":r.get::<_,Option<i64>>(6)?,"cache_write":r.get::<_,Option<i64>>(7)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut q = c.prepare(
+            "SELECT id,started,model,status,input,output,cache_read,cache_write,response_id
+             FROM requests WHERE session=?1 ORDER BY started,id",
+        )?;
+        let requests = q.query_map([id], |r| Ok(json!({
+            "id": r.get::<_, String>(0)?, "started": r.get::<_, i64>(1)?,
+            "model": r.get::<_, Option<String>>(2)?, "status": r.get::<_, String>(3)?,
+            "input": r.get::<_, Option<i64>>(4)?, "output": r.get::<_, Option<i64>>(5)?,
+            "cache_read": r.get::<_, Option<i64>>(6)?, "cache_write": r.get::<_, Option<i64>>(7)?,
+            "response_id": r.get::<_, Option<String>>(8)?,
+        })))?.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(
             json!({"session":metadata,"events":events,"total_events":count,"offset":offset,"requests":requests}),
         )
@@ -788,13 +797,10 @@ mod tests {
             ..Filter::default()
         };
         assert_eq!(s.requests(&f).unwrap()["total"], 0);
-        assert_eq!(
-            s.session("pi:session-fixture", 0).unwrap()["requests"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3
-        );
+        let detail = s.session("pi:session-fixture", 0).unwrap();
+        let requests = detail["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().any(|r| r["response_id"] == "response-900"));
     }
     #[test]
     fn credentials_and_split_sse_secrets_are_redacted_before_storage() {
