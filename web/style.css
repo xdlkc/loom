@@ -517,6 +517,8 @@ footer {
   font-size: 11px;
   color: var(--ink-faint);
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
   justify-content: space-between;
   align-items: center;
   background: var(--bg-top);
@@ -922,7 +924,7 @@ dialog::backdrop { background: rgba(0,0,0,.5); }
   .session-canvas { max-height: 76dvh; }
   .setting-row { flex-wrap: wrap; }
   .runtime, footer { gap: 8px; }
-  footer { flex-wrap: wrap; padding: 10px 12px; }
+  footer { padding: 10px 12px; }
 }
 @media (max-width: 420px) {
   .top-actions .btn-action { padding: 6px; }

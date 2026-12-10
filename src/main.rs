@@ -1,4 +1,5 @@
 mod admin;
+mod build_info;
 mod bundled;
 mod config;
 mod desktop;
@@ -17,7 +18,7 @@ use clap::{Parser, Subcommand};
 use config::Result;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 #[derive(Parser)]
-#[command(version, about = "Loom — local-only unified model gateway.")]
+#[command(version = build_info::CLI_VERSION.as_str(), about = "Loom — local-only unified model gateway.")]
 struct Cli {
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
@@ -26,6 +27,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Print package version, Git commit (when available), and UTC build timestamp.
+    Version,
     Init,
     /// Fetch, build, install and restart Loom while preserving local configuration.
     Update,
@@ -113,6 +116,7 @@ async fn run() -> Result<()> {
         return onboarding::print_summary(&d).await;
     };
     match command {
+        Command::Version => println!("loom {}", *build_info::CLI_VERSION),
         Command::Proxy { url } => network::proxy(&d, url.as_deref())?,
         Command::Update => update::update(&d)?,
         Command::Console { port, host, page } => {

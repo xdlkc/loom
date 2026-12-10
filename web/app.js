@@ -156,6 +156,7 @@ function showLoginGate() {
   $('#content').className = 'stage-content';
   $('#content').replaceChildren();
   $('#runtime-storage').textContent = '';
+  updateBuildVersion(null);
   updateGatewayPill(null);
 }
 
@@ -199,12 +200,24 @@ function updateGatewayPill(setup) {
 function showStorage(settings) {
   const bytes = (settings.database_bytes / 1048576).toFixed(1);
   $('#runtime-storage').textContent = `SQLite 本地保留: ${bytes} MB / ${settings.retention_days} 天`;
-  $('#runtime-storage').title = 'Loom v' + settings.version;
+}
+
+function updateBuildVersion(build) {
+  const footer = $('#version');
+  const short = build?.commit?.slice(0, 8);
+  footer.hidden = !build?.version;
+  footer.textContent = build?.version
+    ? `v${build.version} · ${short || '提交未知'}`
+    : '';
+  footer.title = build?.version
+    ? `提交：${build.commit || '未知'}；构建时间：${build.built_at || '未知'}`
+    : '';
 }
 
 async function loadSetup() {
   const setup = await api('/api/setup');
   state.setup = setup;
+  updateBuildVersion(setup.build);
   updateGatewayPill(setup);
   return setup;
 }

@@ -31,6 +31,7 @@ printf 'clone' > "$HOME/clone-phase"
         &home.join(".cargo/bin/cargo"),
         r#"#!/bin/sh
 case "$1" in --version) echo 'cargo fixture'; exit 0;; esac
+[ "$LOOM_UPDATE_SOURCE" = "$PWD" ] || exit 1
 while [ "$#" -gt 0 ]; do
  if [ "$1" = '--target-dir' ]; then shift; target="$1"; fi
  shift

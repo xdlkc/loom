@@ -1,5 +1,6 @@
 //! Loopback-only console, separate from inference. Browser credentials are short lived.
 use crate::{
+    build_info,
     config::{self, Result},
     harness, manage, network,
     telemetry::{Filter, Store, hash},
@@ -258,7 +259,10 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
             Json(json!({"ok":true})).into_response()
         } else if path == "/api/setup" && method == "GET" {
             match manage::setup_snapshot(&data, &home, gateway_port, None).await {
-                Ok(v) => Json(v).into_response(),
+                Ok(mut v) => {
+                    v["build"] = build_info::json();
+                    Json(v).into_response()
+                }
                 Err(e) => error_msg(500, "SETUP_READ_FAILED", &safe_message(&*e)),
             }
         } else if path == "/api/providers/test" && method == "POST" {
@@ -820,6 +824,8 @@ mod tests {
         assert!(!setup_text.contains("17890"));
         let setup_json: Value = serde_json::from_slice(&setup_bytes).unwrap();
         assert_eq!(setup_json["needs_setup"], false);
+        assert_eq!(setup_json["build"], build_info::json());
+        assert_eq!(setup_json["build"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(setup_json["proxy"]["configured"], true);
 
         // Sync, add custom provider, delete custom provider.
