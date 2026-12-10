@@ -37,7 +37,10 @@ loom console                          # Open web workspace at http://loom.localh
 loom app                              # Open macOS native ~/Applications/Loom.app
 loom doctor --ping                    # Verify permissions, client sync, and safe 1-token upstream probes
 loom update                           # Build latest main and restart safely while preserving keys
+loom --version                        # Package version, Git revision, and UTC build time
 ```
+
+The console footer reports the build served by the running process. If it differs from the CLI, check the installed service and refresh the browser tab after updating. Builds from a source archive without Git metadata show an unknown commit. The revision identifies the source checkout’s HEAD, not uncommitted edits.
 
 ---
 
