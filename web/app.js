@@ -147,6 +147,7 @@ function showLoginGate() {
   $('#quick-sync').hidden = true;
   $('#content').className = 'stage-content';
   $('#content').replaceChildren();
+  updateBuildVersion(null);
   updateGatewayPill(null);
 }
 
@@ -192,9 +193,21 @@ function updateGatewayPill(setup) {
   $('#quick-sync').hidden = readyCount === 0;
 }
 
+function updateBuildVersion(build) {
+  const footer = $('#version');
+  const short = build?.commit?.slice(0, 8);
+  footer.textContent = build?.version
+    ? `v${build.version}\n${short || '提交未知'}`
+    : '本机';
+  footer.title = build?.version
+    ? `提交：${build.commit || '未知'}；构建时间：${build.built_at || '未知'}`
+    : 'Loom 仅在本机回环运行';
+}
+
 async function loadSetup() {
   const setup = await api('/api/setup');
   state.setup = setup;
+  updateBuildVersion(setup.build);
   updateGatewayPill(setup);
   return setup;
 }
@@ -1886,7 +1899,6 @@ async function renderSessions() {
 
 async function renderSettings() {
   const v = await api('/api/settings');
-  $('#version').textContent = 'v' + v.version;
   const panel = el('section', 'panel settings-card');
   const bodyCb = el('input');
   bodyCb.type = 'checkbox';

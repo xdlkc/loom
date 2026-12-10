@@ -94,3 +94,26 @@ fn new_cli_subcommands_expose_expected_flags() {
         );
     }
 }
+
+#[test]
+fn both_version_commands_report_the_embedded_build() {
+    let run = |arg| {
+        let result = Command::new(env!("CARGO_BIN_EXE_loom"))
+            .arg(arg)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let version = run("--version");
+    assert_eq!(version, run("version"));
+    assert!(version.starts_with(concat!("loom ", env!("CARGO_PKG_VERSION"), " (")));
+    let stamp = version.split_once(", built ").unwrap().1;
+    assert!(chrono::DateTime::parse_from_rfc3339(stamp.trim_end_matches(")\n")).is_ok());
+    let hash = env!("LOOM_BUILD_COMMIT");
+    assert!(version.contains(if hash.is_empty() {
+        "commit unknown"
+    } else {
+        &hash[..8]
+    }));
+}

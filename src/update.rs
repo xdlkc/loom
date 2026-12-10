@@ -26,7 +26,9 @@ fn run(step: &Step) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(cwd) = &step.cwd {
-        c.current_dir(cwd);
+        // Each update clones into a fresh directory but shares a Cargo target.
+        // Invalidate that build script even if two clones share filesystem mtimes.
+        c.current_dir(cwd).env("LOOM_UPDATE_SOURCE", cwd);
     }
     if !c.status()?.success() {
         return Err("更新步骤失败".into());

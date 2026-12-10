@@ -37,7 +37,10 @@ loom console                          # 打开网页工作台 http://loom.localh
 loom app                              # 构建并打开 macOS 原生应用 ~/Applications/Loom.app
 loom doctor --ping                    # 检查权限、客户端同步状态与单 Token 连通性
 loom update                           # 拉取 main 编译并平滑重启，原配置与密钥不变
+loom --version                        # 包版本、Git 提交和 UTC 构建时间
 ```
+
+控制台页脚显示运行中服务的构建。如果和命令行不一致，请核对安装的服务，更新后刷新已打开的网页。无 Git 元数据的源码归档会显示「提交未知」。提交号标识源码 checkout 的 HEAD，不包含未提交的改动。
 
 ---
 
