@@ -72,6 +72,14 @@ enum Command {
     Sync,
     Status,
     Check,
+    /// List configured providers and their gateway models offline.
+    Models {
+        /// Filter by provider route prefix or configuration ID.
+        provider: Option<String>,
+        /// Print a machine-readable JSON catalog.
+        #[arg(long)]
+        json: bool,
+    },
     /// Diagnose local setup, client sync, and optionally verify provider connectivity.
     #[command(alias = "test")]
     Doctor {
@@ -197,6 +205,7 @@ async fn run() -> Result<()> {
             }
             println!("配置有效，{} 个模型；不输出 Key。", models.len());
         }
+        Command::Models { provider, json } => manage::list_models(&d, provider.as_deref(), json)?,
         Command::Serve { port, admin_port } => {
             config::init(&d)?;
             let bind = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;

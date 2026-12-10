@@ -4,8 +4,10 @@ use crate::{
     config::{self, Result},
     gateway, network, validate_key,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -217,6 +219,92 @@ fn has_valid_key(provider: &Value) -> bool {
     provider["keyFile"]
         .as_str()
         .is_some_and(|p| fs::read_to_string(p).is_ok_and(|s| !s.trim().is_empty()))
+}
+
+#[derive(Serialize)]
+struct ListedProvider<'a> {
+    id: &'a str,
+    prefix: &'a str,
+    name: &'a str,
+    enabled: bool,
+    has_key: bool,
+    models: Vec<ListedModel>,
+}
+
+#[derive(Serialize)]
+struct ListedModel {
+    id: String,
+    context_window: Option<u64>,
+    max_output_tokens: Option<u64>,
+}
+
+pub fn list_models(data: &Path, provider_filter: Option<&str>, as_json: bool) -> Result<()> {
+    let registry = config::read(&data.join("providers.json"))?;
+    let mut models_by_provider: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for model in config::catalog(&registry)? {
+        models_by_provider
+            .entry(model.provider_id)
+            .or_default()
+            .push(ListedModel {
+                id: model.id,
+                context_window: model.m["contextWindow"].as_u64(),
+                max_output_tokens: model.m["maxTokens"].as_u64(),
+            });
+    }
+
+    let mut providers = Vec::new();
+    for (id, provider) in registry["providers"]
+        .as_object()
+        .ok_or("providers required")?
+    {
+        let prefix = config::provider_prefix(id, provider);
+        if provider_filter.is_some_and(|filter| filter != prefix && filter != id) {
+            continue;
+        }
+        providers.push(ListedProvider {
+            id,
+            prefix,
+            name: provider["name"].as_str().unwrap_or(id),
+            enabled: provider["enabled"] == true,
+            has_key: has_valid_key(provider),
+            models: models_by_provider.remove(id).unwrap_or_default(),
+        });
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"providers": providers}))?
+        );
+    } else if providers.is_empty() {
+        println!("未找到匹配的供应商。");
+    } else {
+        for provider in providers {
+            println!(
+                "{} ({}) · {} · {}",
+                provider.prefix,
+                provider.name,
+                if provider.enabled {
+                    "已启用"
+                } else {
+                    "已停用"
+                },
+                if provider.has_key {
+                    "Key 已保存"
+                } else {
+                    "缺少 Key"
+                },
+            );
+            for model in provider.models {
+                let context = model.context_window.map_or("-".into(), |n| n.to_string());
+                let output = model
+                    .max_output_tokens
+                    .map_or("-".into(), |n| n.to_string());
+                println!("  {}  ctx {context}  max-out {output}", model.id);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize_model_entry(v: &Value) -> Result<Value> {

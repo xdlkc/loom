@@ -36,11 +36,14 @@ cargo build --release --locked
 loom console                          # Open web workspace at http://loom.localhost:4320/
 loom app                              # Open macOS native ~/Applications/Loom.app
 loom doctor --ping                    # Verify permissions, client sync, and safe 1-token upstream probes
+loom models                           # List configured providers and their gateway models offline
 loom update                           # Build latest main and restart safely while preserving keys
 loom --version                        # Package version, Git revision, and UTC build time
 ```
 
 The console footer reports the build served by the running process. If it differs from the CLI, check the installed service and refresh the browser tab after updating. Builds from a source archive without Git metadata show an unknown commit. The revision identifies the source checkout’s HEAD, not uncommitted edits.
+
+`loom models [PROVIDER] [--json]` reads the local provider registry without starting the gateway. It shows all configured providers, their enabled and key status, and the same model catalog as `GET /v1/models`, including bundled models. Disabled providers have empty model lists. Filter by route prefix or configuration ID (for example `loom models deepseek`). Use `--json` for a `providers` array with model IDs, context windows and maximum output tokens. Unknown limits appear as `-` in text or `null` in JSON. Key values are never printed.
 
 ---
 
