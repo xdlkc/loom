@@ -903,6 +903,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "percent-encoding",
  "rand 0.9.5",
  "regex",
  "reqwest",

@@ -74,7 +74,8 @@ Full endpoint specifications and vendor support matrices live in [docs/gateway-a
 
 ## Observability & Client Sync
 
-- **Local Workspace (`loom console` / `Loom.app`)**: Guided onboarding, provider/model management, outbound proxy settings, latency/TTFT/cache analytics, sanitized request/response inspection, and incremental native transcript replay (SQLite stored locally with `0600` permissions). See [docs/observability.md](docs/observability.md).
+- **Local workspace (`loom console` / `Loom.app`).** The console opens the setup guide on first use and the call overview once a model is ready. Compare input, output, and cached tokens over 24 hours, 7 days, or 30 days. Follow the trace link in a model row to inspect requests for that provider, model, and harness. The top navigation also opens provider settings, client sync, outbound proxy settings, session replay, and retention controls. On narrow screens, use the page selector beside Loom.
+- **Session replay.** Open a request’s linked session to inspect the conversation or timeline. Long transcripts are paginated and events with a matching response ID link to their gateway request. The console serves its fonts locally and stores redacted traces in a private SQLite file with `0600` permissions. [Observability details](docs/observability.md).
 - **Client Sync (`loom sync`)**: Synchronizes `pi`, `OpenCode V2`, and `Claude Code` configs (including vendor-accurate thinking controls verified by `tests/pi-thinking.mjs`) with automatic backups while keeping upstream keys out of client files. See [docs/gateway-api.md](docs/gateway-api.md) and [prototypes/session-workspace/README.md](prototypes/session-workspace/README.md).
 
 ---

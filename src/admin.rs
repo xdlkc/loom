@@ -105,6 +105,36 @@ fn query(uri: &axum::http::Uri) -> HashMap<String, String> {
         .map(|u| u.query_pairs().into_owned().collect())
         .unwrap_or_default()
 }
+fn console_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match path {
+        "/" => (
+            "text/html; charset=utf-8",
+            include_bytes!("../web/index.html"),
+        ),
+        "/app.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("../web/app.js"),
+        ),
+        "/style.css" => (
+            "text/css; charset=utf-8",
+            include_bytes!("../web/style.css"),
+        ),
+        "/fonts/inter-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("../web/fonts/inter-latin.woff2"),
+        ),
+        "/fonts/jetbrains-mono-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("../web/fonts/jetbrains-mono-latin.woff2"),
+        ),
+        "/fonts/OFL.txt" => (
+            "text/plain; charset=utf-8",
+            include_bytes!("../web/fonts/OFL.txt"),
+        ),
+        _ => return None,
+    })
+}
+
 async fn handle(State(app): State<App>, req: Request) -> Response {
     let h = req.headers().clone();
     let path = req.uri().path().to_string();
@@ -129,24 +159,10 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
     {
         return error(403, "LOCAL_SAME_ORIGIN_REQUIRED");
     }
-    let mut result = if method == "GET" && path == "/" {
-        (
-            [("content-type", "text/html; charset=utf-8")],
-            include_str!("../web/index.html"),
-        )
-            .into_response()
-    } else if method == "GET" && path == "/app.js" {
-        (
-            [("content-type", "application/javascript; charset=utf-8")],
-            include_str!("../web/app.js"),
-        )
-            .into_response()
-    } else if method == "GET" && path == "/style.css" {
-        (
-            [("content-type", "text/css; charset=utf-8")],
-            include_str!("../web/style.css"),
-        )
-            .into_response()
+    let mut result = if method == "GET"
+        && let Some((mime, bytes)) = console_asset(&path)
+    {
+        ([("content-type", mime)], bytes).into_response()
     } else if method == "POST" && path == "/api/launch" {
         if origin.is_some() {
             return error(403, "CLI_ONLY");
@@ -356,8 +372,15 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                     ("GET","/api/settings")=>Ok(json!({"capture_bodies":store.setting("capture_bodies",json!(true)),"retention_days":store.setting("retention_days",json!(30)),"import_sessions":store.setting("import_sessions",json!(true)),"last_import":store.setting("last_import",Value::Null),"version":env!("CARGO_PKG_VERSION"),"database_bytes":std::fs::metadata(store.dir.join("traces.sqlite3")).map(|m|m.len()).unwrap_or(0)})),
                     ("POST","/api/import")=>harness::import(&store,&home,&data),
                     ("POST","/api/prune")=>Ok(json!({"removed_requests":store.retention()?})),
-                    _ if operation=="GET"&&route.starts_with("/api/requests/")=>store.request(route.trim_start_matches("/api/requests/")),
-                    _ if operation=="GET"&&route.starts_with("/api/sessions/")=>store.session(route.trim_start_matches("/api/sessions/"),f.offset),
+                    ("GET", path) => {
+                        if let Some(id) = path.strip_prefix("/api/requests/") {
+                            store.request(&percent_encoding::percent_decode_str(id).decode_utf8()?)
+                        } else if let Some(id) = path.strip_prefix("/api/sessions/") {
+                            store.session(&percent_encoding::percent_decode_str(id).decode_utf8()?, f.offset)
+                        } else {
+                            Err("NOT_FOUND".into())
+                        }
+                    },
                     _=>Err("NOT_FOUND".into())
                 }
             }).await;
@@ -475,6 +498,11 @@ mod tests {
         config::init(&d).unwrap();
         let key = std::fs::read_to_string(d.join("hub.key")).unwrap();
         let store = Store::open(&d).unwrap();
+        let session_id = "pi:example+7%";
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO sessions(id,harness,native_id,started,updated) VALUES(?1,'pi','example+7%',1,1)",
+            [session_id],
+        ).unwrap();
         let app = router(App::new_with_home(d, h, store, 4320, 4319));
         assert_eq!(
             app.clone()
@@ -554,6 +582,21 @@ mod tests {
         assert_eq!(response.status(), 200);
         let data = to_bytes(response.into_body(), 65536).await.unwrap();
         assert!(!String::from_utf8_lossy(&data).contains(key.trim()));
+        let mut detail = request(
+            "GET",
+            "/api/sessions/pi%3Aexample%2B7%25",
+            None,
+            None,
+            Value::Null,
+        );
+        detail
+            .headers_mut()
+            .insert("cookie", cookie.split(';').next().unwrap().parse().unwrap());
+        let response = app.clone().oneshot(detail).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["session"]["id"], session_id);
         let mut bad = request("GET", "/api/overview", None, None, Value::Null);
         bad.headers_mut()
             .insert("host", "attacker.invalid:4320".parse().unwrap());
