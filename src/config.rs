@@ -135,8 +135,41 @@ pub fn endpoint(base: &str) -> Result<String> {
     }
     Ok(base.trim_end_matches('/').into())
 }
+pub const BAILIAN_TOKEN_PLAN: &str =
+    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+const BAILIAN_TOKEN_ANTHROPIC: &str =
+    "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic";
+const BAILIAN_TOKEN_HOST: &str = "token-plan.cn-beijing.maas.aliyuncs.com";
+
+pub fn is_bailian_token_plan(base: &str) -> bool {
+    base.trim_end_matches('/') == BAILIAN_TOKEN_PLAN
+}
+
+// Check the Token Plan key's documented shape only on the Token Plan endpoint.
+// Coding Plan keys can also start with sk-sp-; format alone cannot identify the plan.
+pub fn validate_bailian_plan_key(base: &str, key: &str) -> Result<()> {
+    if reqwest::Url::parse(base).is_ok_and(|u| u.host_str() == Some(BAILIAN_TOKEN_HOST))
+        && !key
+            .trim()
+            .strip_prefix("sk-sp-")
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err("百炼 Token Plan 需要套餐专属 API Key（sk-sp-）；同前缀不代表同套餐。".into());
+    }
+    Ok(())
+}
+
 pub fn anthropic(p: &Value) -> Result<Option<String>> {
     let base = p["baseURL"].as_str().ok_or("baseURL required")?;
+    if is_bailian_token_plan(base) {
+        if p["anthropicBaseURL"]
+            .as_str()
+            .is_some_and(|value| value.trim_end_matches('/') != BAILIAN_TOKEN_ANTHROPIC)
+        {
+            return Err("百炼 Token Plan 只能使用套餐专属 Anthropic 地址。".into());
+        }
+        return Ok(Some(format!("{BAILIAN_TOKEN_ANTHROPIC}/v1/messages")));
+    }
     let native = p["anthropicBaseURL"]
         .as_str()
         .or(match base.trim_end_matches('/') {
@@ -167,14 +200,14 @@ pub fn anthropic(p: &Value) -> Result<Option<String>> {
         })
         .transpose()
 }
-// LongCat's Anthropic-compatible endpoint explicitly requires Bearer authentication.
+// LongCat and Bailian Token Plan document Bearer authentication for Messages.
 // Determine this from the resolved upstream URL, not a user-selected provider prefix.
 pub fn anthropic_bearer(p: &Value) -> bool {
     anthropic(p)
         .ok()
         .flatten()
         .and_then(|s| reqwest::Url::parse(&s).ok())
-        .is_some_and(|u| u.host_str() == Some("api.longcat.chat"))
+        .is_some_and(|u| matches!(u.host_str(), Some("api.longcat.chat" | BAILIAN_TOKEN_HOST)))
 }
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -690,6 +723,26 @@ mod tests {
         write(&h.join(".config/opencode/opencode.json"), b"{}").unwrap();
         assert!(sync(&d, &h).is_err());
     }
+    #[test]
+    fn bailian_plan_check_is_scoped_to_the_token_plan_endpoint() {
+        // The Token Plan endpoint only accepts the documented sk-sp- shape.
+        assert!(validate_bailian_plan_key(BAILIAN_TOKEN_PLAN, "sk-sp-FIXTURE").is_ok());
+        assert!(validate_bailian_plan_key(BAILIAN_TOKEN_PLAN, "sk-ORDINARY_FIXTURE").is_err());
+        assert!(validate_bailian_plan_key(BAILIAN_TOKEN_PLAN, "sk-sp-").is_err());
+        assert!(validate_bailian_plan_key(BAILIAN_TOKEN_PLAN, "").is_err());
+
+        // Both plans issue sk-sp- keys, so Coding Plan and metered bases stay unchecked.
+        for base in [
+            "https://coding.dashscope.aliyuncs.com/v1",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "https://proxy.invalid/v1",
+            "not a url",
+        ] {
+            assert!(validate_bailian_plan_key(base, "sk-sp-FIXTURE").is_ok());
+            assert!(validate_bailian_plan_key(base, "sk-ORDINARY_FIXTURE").is_ok());
+        }
+    }
+
     #[test]
     fn comment_detection_ignores_strings() {
         assert!(!has_comments(
