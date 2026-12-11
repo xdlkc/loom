@@ -174,6 +174,7 @@ async fn run() -> Result<()> {
             let kp = PathBuf::from(p["keyFile"].as_str().ok_or("keyFile missing")?);
             let key = rpassword::prompt_password("API Key（隐藏输入）: ")?;
             validate_key(&key)?;
+            config::validate_bailian_plan_key(p["baseURL"].as_str().unwrap_or_default(), &key)?;
             config::backup(&kp, &d)?;
             config::write(&kp, key.trim().as_bytes())?;
             println!("Key 已保存在本机。");

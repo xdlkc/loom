@@ -154,14 +154,20 @@ fn wizard(
     }
     Ok(())
 }
-fn read_key(io: &mut dyn Input, prompt: &str) -> Result<String> {
+fn read_key(io: &mut dyn Input, prompt: &str, base: &str) -> Result<String> {
     loop {
         let key = io.secret(prompt)?;
         if key.trim().is_empty() {
             return Ok(String::new());
         }
         if validate_key(&key).is_ok() {
-            return Ok(key.trim().to_string());
+            match config::validate_bailian_plan_key(base, &key) {
+                Ok(()) => return Ok(key.trim().to_string()),
+                Err(e) => {
+                    io.say(&e.to_string());
+                    continue;
+                }
+            }
         }
         io.say("Key 格式无效，请重新粘贴；回车跳过。未保存此次输入。");
     }
@@ -205,7 +211,7 @@ fn configure_preset(d: &Path, p: &PresetInfo, io: &mut dyn Input) -> Result<()> 
         "\n{} · {}\n  获取地址：{}\n  提示：{}",
         p.name, p.key_hint, p.key_url, p.pitfall_hint
     ));
-    let key = read_key(io, &format!("API Key（隐藏输入；{action}）"))?;
+    let key = read_key(io, &format!("API Key（隐藏输入；{action}）"), p.base)?;
     if key.is_empty() {
         return Ok(());
     }
@@ -266,14 +272,14 @@ fn custom_provider(d: &Path, io: &mut dyn Input) -> Result<()> {
     if r["providers"].get(&pid).is_some() || key_path.exists() {
         return Err("provider exists; use loom set-key".into());
     }
-    let mut v = json!({"prefix":prefix,"name":name,"baseURL":base,"billing":billing,
+    let mut v = json!({"prefix":prefix,"name":name,"baseURL":&base,"billing":billing,
         "keyFile":key_path,"enabled":true,"models":models_json(&ids, false)});
     if !native.is_empty() {
         v["anthropicBaseURL"] = json!(native);
     }
     r["providers"][&pid] = v;
     config::catalog(&r)?;
-    let key = read_key(io, "推理 API Key（隐藏输入；回车取消）")?;
+    let key = read_key(io, "推理 API Key（隐藏输入；回车取消）", &base)?;
     if key.is_empty() {
         return Ok(());
     }
@@ -544,7 +550,16 @@ mod tests {
     #[test]
     fn all_presets_validate_with_separate_billing_and_native_routes() {
         let t = tempfile::tempdir().unwrap();
-        let keys = vec!["FIXTURE_KEY"; PRESETS.len()];
+        let keys: Vec<_> = PRESETS
+            .iter()
+            .map(|p| {
+                if p.id == "qwen-token" {
+                    "sk-sp-FIXTURE"
+                } else {
+                    "FIXTURE_KEY"
+                }
+            })
+            .collect();
         let mut io = Script::new(&[], &keys);
         wizard(
             t.path(),
@@ -556,11 +571,12 @@ mod tests {
         .unwrap();
         let r = config::read(&t.path().join("providers.json")).unwrap();
         let catalog = config::catalog(&r).unwrap();
-        assert_eq!(catalog.len(), 139);
+        assert_eq!(catalog.len(), 145);
         for m in catalog {
             if m.id.starts_with("openai/")
                 || m.id.starts_with("moonshot/")
-                || crate::bundled::chat_only(m.p["baseURL"].as_str().unwrap())
+                || (crate::bundled::chat_only(m.p["baseURL"].as_str().unwrap())
+                    && !m.id.starts_with("qwen-token/"))
             {
                 assert!(config::anthropic(&m.p).unwrap().is_none());
             } else {
@@ -638,6 +654,27 @@ mod tests {
         assert!(!h.exists());
         assert!(!t.path().join("keys").exists());
     }
+    #[test]
+    fn token_plan_cli_retries_wrong_plan_key_without_echoing_either_key() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let mut io = Script::new(&[], &["sk-ORDINARY_FIXTURE", "sk-sp-PLAN_FIXTURE"]);
+        wizard(
+            t.path(),
+            &home,
+            Some(selection("qwen-token").unwrap()),
+            false,
+            &mut io,
+        )
+        .unwrap();
+        assert!(io.output.contains("Token Plan 需要"));
+        assert!(!io.output.contains("ORDINARY_FIXTURE") && !io.output.contains("PLAN_FIXTURE"));
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("keys/local-qwen-token.key")).unwrap(),
+            "sk-sp-PLAN_FIXTURE"
+        );
+    }
+
     #[test]
     fn invalid_input_retries_without_saving_or_printing_it() {
         let t = tempfile::tempdir().unwrap();

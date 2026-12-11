@@ -135,8 +135,51 @@ pub fn endpoint(base: &str) -> Result<String> {
     }
     Ok(base.trim_end_matches('/').into())
 }
+pub const BAILIAN_TOKEN_PLAN: &str =
+    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+const BAILIAN_TOKEN_ANTHROPIC: &str =
+    "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic";
+const BAILIAN_TOKEN_HOST: &str = "token-plan.cn-beijing.maas.aliyuncs.com";
+
+pub fn is_bailian_token_plan(base: &str) -> bool {
+    base.trim_end_matches('/') == BAILIAN_TOKEN_PLAN
+}
+
+// Keep this check scoped to Aliyun's own endpoints. It is not a validator for
+// arbitrary custom proxies or other vendors' keys.
+pub fn validate_bailian_plan_key(base: &str, key: &str) -> Result<()> {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return Ok(());
+    };
+    let Some(host) = url.host_str() else {
+        return Ok(());
+    };
+    let token_plan_key = key.trim().strip_prefix("sk-sp-");
+    if host == BAILIAN_TOKEN_HOST {
+        if !token_plan_key.is_some_and(|s| !s.is_empty()) {
+            return Err("百炼 Token Plan 需要 sk-sp- 开头的专属 API Key。".into());
+        }
+    } else if token_plan_key.is_some()
+        && (host == "dashscope.aliyuncs.com"
+            || host.ends_with(".dashscope.aliyuncs.com")
+            || host.ends_with(".maas.aliyuncs.com"))
+    {
+        return Err("百炼 Token Plan Key 不能用于按量或 Coding Plan；请选择 qwen-token。".into());
+    }
+    Ok(())
+}
+
 pub fn anthropic(p: &Value) -> Result<Option<String>> {
     let base = p["baseURL"].as_str().ok_or("baseURL required")?;
+    if is_bailian_token_plan(base) {
+        if p["anthropicBaseURL"]
+            .as_str()
+            .is_some_and(|value| value.trim_end_matches('/') != BAILIAN_TOKEN_ANTHROPIC)
+        {
+            return Err("百炼 Token Plan 只能使用套餐专属 Anthropic 地址。".into());
+        }
+        return Ok(Some(format!("{BAILIAN_TOKEN_ANTHROPIC}/v1/messages")));
+    }
     let native = p["anthropicBaseURL"]
         .as_str()
         .or(match base.trim_end_matches('/') {
@@ -167,14 +210,14 @@ pub fn anthropic(p: &Value) -> Result<Option<String>> {
         })
         .transpose()
 }
-// LongCat's Anthropic-compatible endpoint explicitly requires Bearer authentication.
+// LongCat and Bailian Token Plan document Bearer authentication for Messages.
 // Determine this from the resolved upstream URL, not a user-selected provider prefix.
 pub fn anthropic_bearer(p: &Value) -> bool {
     anthropic(p)
         .ok()
         .flatten()
         .and_then(|s| reqwest::Url::parse(&s).ok())
-        .is_some_and(|u| u.host_str() == Some("api.longcat.chat"))
+        .is_some_and(|u| matches!(u.host_str(), Some("api.longcat.chat" | BAILIAN_TOKEN_HOST)))
 }
 #[derive(Clone, Debug)]
 pub struct Model {

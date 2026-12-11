@@ -1,0 +1,77 @@
+{
+  "baseURL": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+  "sources": [
+    "https://help.aliyun.com/zh/model-studio/token-plan-personal-overview",
+    "https://help.aliyun.com/zh/model-studio/token-plan-team-overview",
+    "https://help.aliyun.com/zh/model-studio/text-generation-model/",
+    "https://help.aliyun.com/zh/model-studio/deepseek-v4-1-flash"
+  ],
+  "models": [
+    {
+      "id": "qwen3.8-flash",
+      "name": "Qwen 3.8 Flash",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true
+    },
+    {
+      "id": "qwen4-max",
+      "name": "Qwen 4 Max",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true
+    },
+    {
+      "id": "qwen3.8-max",
+      "name": "Qwen 3.8 Max",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true
+    },
+    {
+      "id": "qwen3.7-plus",
+      "name": "Qwen 3.7 Plus",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash",
+      "contextWindow": 1000000,
+      "maxTokens": 393216,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017",
+      "name": "DeepSeek V4.1 Flash 1017",
+      "contextWindow": 1000000,
+      "maxTokens": 393216,
+      "input": [
+        "text",
+        "image"
+      ],
+      "reasoning": true
+    }
+  ]
+}
