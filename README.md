@@ -59,6 +59,10 @@ The console footer reports the build served by the running process. If it differ
 | 6 | `longcat` | LongCat Open Platform | LongCat API Key | `LongCat-2.5` |
 | 7 | `openai` | OpenAI Official API | Platform API Key (`sk-...`) | `gpt-5.4-mini`, `gpt-5.4`, `gpt-6.2-sol` + bundled catalog |
 
+There are 24 provider presets. The additional API-key routes include Qwen (Model Studio API / Coding Plan), Volcengine Ark Coding Plan, Moonshot API, Z.ai Coding Plan, SiliconFlow China, Xiaomi MiMo, Gemini API, xAI, OpenRouter, Groq, Mistral, Cerebras, Together, Fireworks, OpenCode Go and Ollama Cloud. See the [endpoint-specific model list](catalog/compatible.json). Use `loom add qwen-coding mimo openrouter` (or the web console) to configure selected routes; `loom models --json` lists only configured routes.
+
+New presets use OpenAI-compatible chat, not a subscription/OAuth login adapter or a guarantee of account-level model access. Existing vendor-native endpoints are unchanged. Manage custom HTTPS endpoints with `loom add --custom`. Hermes can use Loom as a custom OpenAI-compatible endpoint; Loom does not modify Hermes configuration.
+
 See [docs/gateway-api.md](docs/gateway-api.md) for bundled multi-machine catalogs (`catalog/*.json`), `providers.json` schema, and `loom proxy` / service installation details.
 
 ---

@@ -40,3 +40,21 @@ fn add_help_explains_presets_and_keeps_custom_configuration_available() {
         .unwrap();
     assert!(!r.status.success());
 }
+
+#[test]
+fn unknown_provider_hint_lists_current_presets() {
+    let t = tempfile::tempdir().unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_loom"))
+        .args(["add", "unknown-preset"])
+        .env("HOME", t.path())
+        .env("MODEL_HUB_DATA_DIR", t.path().join("data"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!r.status.success());
+    let stderr = String::from_utf8_lossy(&r.stderr);
+    for preset in ["zenmux", "qwen-coding", "openrouter", "ollama-cloud"] {
+        assert!(stderr.contains(preset), "missing {preset}: {stderr}");
+    }
+    assert!(!t.path().join("data").exists());
+}

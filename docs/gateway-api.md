@@ -66,12 +66,15 @@ For the provider-agnostic unified API (`/u/v1/*`), see [docs/unified-protocol.md
 
 ### Bundled Multi-Machine Catalogs
 
-Loom embeds [catalog/zenmux.json](../catalog/zenmux.json), [catalog/glm.json](../catalog/glm.json), [catalog/kimi.json](../catalog/kimi.json), and [catalog/openai.json](../catalog/openai.json) at compile time:
+Loom embeds the public JSON files in [catalog/](../catalog), including the curated [compatible catalog](../catalog/compatible.json). The compatible snapshot records the source digest, catalog provider ID and the corresponding provider docs. It includes tool-capable text-output models and exposes only text/image inputs supported by Loom's client catalog. Context/output limits are catalog metadata, not account entitlements. [models.dev attribution and license](../catalog/MODELS-DEV-LICENSE).
 
 - Existing providers matching those official `baseURL` endpoints receive newly bundled models at runtime without modifying `providers.json` or key files.
 - Machines without a configured provider will not auto-create one.
 - Local entries with the same `id` always take precedence (preserving custom names, limits, and `"enabled": false` overrides).
 - Set `"includeBundledModels": false` on a provider to opt out completely.
+
+- A preset matches the exact configured upstream base URL (allowing only trailing slash differences). Separate account plans and endpoints remain independent. A preset cannot change the key of an existing route with the same prefix but a different base URL.
+- The snapshot requires no runtime catalog network request. Update it through source review, not through automatic activation of all upstream model entries. Presets marked `chatOnly` expose Chat Completions; they do not advertise native `/u/v1` capabilities. A vendor may offer additional APIs outside the verified scope of Loom's preset.
 
 ### Central Configuration & Service Commands
 
