@@ -437,7 +437,11 @@ fn resolve_target(
         }
         let (pid, prov, up_m, disp) = resolve_model_route(registry, explicit_prefix, rm)?;
         let prefix = config::provider_prefix(&pid, &prov).to_string();
-        let kind = detect_provider_kind(prov["baseURL"].as_str().unwrap_or(""));
+        let base = prov["baseURL"].as_str().unwrap_or("");
+        if crate::bundled::chat_only(base) {
+            return Err("CAPABILITY_NOT_SUPPORTED");
+        }
+        let kind = detect_provider_kind(base);
         Ok(ResolvedTarget {
             prefix,
             provider_id: pid,
@@ -453,7 +457,11 @@ fn resolve_target(
             return Err("PROVIDER_REQUIRED");
         };
         let (pid, prov) = resolve_explicit_provider(registry, ep)?;
-        let kind = detect_provider_kind(prov["baseURL"].as_str().unwrap_or(""));
+        let base = prov["baseURL"].as_str().unwrap_or("");
+        if crate::bundled::chat_only(base) {
+            return Err("CAPABILITY_NOT_SUPPORTED");
+        }
+        let kind = detect_provider_kind(base);
         Ok(ResolvedTarget {
             prefix: ep.to_string(),
             provider_id: pid,
@@ -462,6 +470,14 @@ fn resolve_target(
             upstream_model: None,
             display_model: None,
         })
+    }
+}
+
+fn target_error_status(code: &str) -> u16 {
+    if code == "CAPABILITY_NOT_SUPPORTED" {
+        501
+    } else {
+        400
     }
 }
 
@@ -834,7 +850,7 @@ fn resolve_from_json(
         non_empty_str(body, "model"),
         require_model,
     )
-    .map_err(|code| Box::new(recorded_code_error(trace, 400, code)))
+    .map_err(|code| Box::new(recorded_code_error(trace, target_error_status(code), code)))
 }
 
 fn prepare_trace(
@@ -1158,9 +1174,9 @@ fn handle_capabilities(registry: &Value) -> Response {
         entries.push(json!({
             "prefix": prefix,
             "name": p["name"],
-            "vendor": kind.vendor.as_str(),
+            "vendor": if crate::bundled::chat_only(base) { "openai-compatible" } else { kind.vendor.as_str() },
             "mode": mode,
-            "capabilities": vendor_capabilities(kind, has_anthropic),
+            "capabilities": if crate::bundled::chat_only(base) { vec![] } else { vendor_capabilities(kind, has_anthropic) },
         }));
     }
     Json(json!({
@@ -1512,7 +1528,7 @@ async fn handle_voices(
         None,
         false,
     )
-    .map_err(|c| Box::new(recorded_code_error(trace, 400, c)))?;
+    .map_err(|c| Box::new(recorded_code_error(trace, target_error_status(c), c)))?;
 
     if target.kind.coding_plan {
         return Err(Box::new(recorded_code_error(
@@ -1686,7 +1702,7 @@ async fn handle_transcriptions(
         raw_model.as_deref(),
         false,
     )
-    .map_err(|c| Box::new(recorded_code_error(trace, 400, c)))?;
+    .map_err(|c| Box::new(recorded_code_error(trace, target_error_status(c), c)))?;
     if matches!(target.kind.vendor, Vendor::OpenAi | Vendor::Glm) && target.upstream_model.is_none()
     {
         return Err(Box::new(recorded_code_error(trace, 400, "UNKNOWN_MODEL")));
@@ -2622,7 +2638,7 @@ async fn handle_ocr(
             raw_model.as_deref(),
             false,
         )
-        .map_err(|c| Box::new(recorded_code_error(trace, 400, c)))?;
+        .map_err(|c| Box::new(recorded_code_error(trace, target_error_status(c), c)))?;
         let filename = file_part.filename.unwrap_or_else(|| "document.png".into());
         return run_ocr(
             ctx,

@@ -177,17 +177,18 @@ async fn running_gateway_and_startup_client_sync_share_the_bundled_catalog() {
         );
     }
     // HTTP readiness and the background client sync are independent tasks.
+    let want = catalog["data"].as_array().unwrap().len();
     let mut count = 0;
     for _ in 0..100 {
         let cc =
             serde_json::from_slice::<Value>(&fs::read(h.join(".claude/settings.json")).unwrap())
                 .unwrap();
         count = cc["modelPicker"]["options"].as_array().map_or(0, Vec::len);
-        if count == 5 {
+        if count == want {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert_eq!(count, 5, "background client sync did not complete");
+    assert_eq!(count, want, "background client sync did not complete");
     assert_eq!(fs::read(d.join("providers.json")).unwrap(), before);
 }

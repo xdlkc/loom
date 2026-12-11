@@ -30,6 +30,14 @@ impl Input for Terminal {
     }
 }
 
+fn preset_ids() -> String {
+    PRESETS
+        .iter()
+        .map(|p| p.id)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn selection(s: &str) -> Result<Vec<usize>> {
     if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("all") || s.trim() == "全部" {
         return Ok((0..PRESETS.len()).collect());
@@ -73,7 +81,10 @@ pub fn configure(d: &Path, requested: &[String], custom: bool) -> Result<()> {
         None
     } else {
         let chosen = selection(&requested.join(",")).map_err(|_| {
-            eprintln!("供应商可选：zenmux / glm / minimax / deepseek / kimi / longcat / openai；其他供应商用 loom add --custom。");
+            eprintln!(
+                "供应商可选：{}；其他供应商用 loom add --custom。",
+                preset_ids()
+            );
             "unknown provider"
         })?;
         Some(chosen)
@@ -203,6 +214,9 @@ fn configure_preset(d: &Path, p: &PresetInfo, io: &mut dyn Input) -> Result<()> 
     let key = read_key(io, &format!("API Key（隐藏输入；{action}）"))?;
     if key.is_empty() {
         return Ok(());
+    }
+    if existing.is_some() {
+        manage::check_preset_endpoint(p, &r["providers"][&pid])?;
     }
     if std::fs::read(&registry)? != before {
         return Err("configuration changed; retry".into());
@@ -375,7 +389,8 @@ pub async fn interactive_menu(d: &Path) -> Result<()> {
 
         println!("\n请选择操作：");
         println!(
-            "  1. 配置 / 更新预设模型厂商 Key（ZenMux / GLM / MiniMax / DeepSeek / Kimi / LongCat / OpenAI）"
+            "  1. 配置 / 更新预设模型厂商 Key（{} 个预设，含 Qwen、Moonshot、OpenRouter 与 Coding Plan）",
+            PRESETS.len()
         );
         println!("  2. 添加自定义 HTTPS 兼容厂商");
         println!("  3. 运行环境诊断与真实连通性测试 (doctor --ping)");
@@ -480,9 +495,28 @@ mod tests {
         assert!(selection("0").unwrap().is_empty());
         assert_eq!(selection("LongCat").unwrap(), vec![5]);
         assert_eq!(selection("OpenAI").unwrap(), vec![6]);
-        for bad in ["8", "1,unknown", "0,1", ","] {
+        for bad in ["999", "1,unknown", "0,1", ","] {
             assert!(selection(bad).is_err());
         }
+    }
+    #[test]
+    fn every_preset_id_is_selectable_by_name_or_number() {
+        for (index, preset) in PRESETS.iter().enumerate() {
+            assert_eq!(selection(preset.id).unwrap(), vec![index]);
+            assert_eq!(
+                selection(&preset.id.to_ascii_uppercase()).unwrap(),
+                vec![index]
+            );
+            assert_eq!(selection(&(index + 1).to_string()).unwrap(), vec![index]);
+        }
+        assert_eq!(
+            preset_ids(),
+            PRESETS
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        );
     }
     #[test]
     fn default_flow_only_asks_for_selection_and_keys_skips_empty_and_syncs() {
@@ -494,10 +528,10 @@ mod tests {
             &json!({"permissions":{"defaultMode":"manual"}}),
         )
         .unwrap();
-        let mut io = Script::new(
-            &[""],
-            &["ZENMUX_FIXTURE", "", "", "DEEPSEEK_FIXTURE", "", "", ""],
-        );
+        let mut keys = vec![""; PRESETS.len()];
+        keys[0] = "ZENMUX_FIXTURE";
+        keys[3] = "DEEPSEEK_FIXTURE";
+        let mut io = Script::new(&[""], &keys);
         wizard(&d, &h, None, false, &mut io).unwrap();
         assert!(io.lines.is_empty() && io.keys.is_empty());
         let r = config::read(&d.join("providers.json")).unwrap();
@@ -516,7 +550,7 @@ mod tests {
                 .iter()
                 .filter(|m| m.id.starts_with("zenmux/"))
                 .count(),
-            7
+            11
         );
         assert!(!io.output.contains("ZENMUX_FIXTURE"));
         for file in [
@@ -535,18 +569,8 @@ mod tests {
     #[test]
     fn all_presets_validate_with_separate_billing_and_native_routes() {
         let t = tempfile::tempdir().unwrap();
-        let mut io = Script::new(
-            &[],
-            &[
-                "FIXTURE_A",
-                "FIXTURE_B",
-                "FIXTURE_C",
-                "FIXTURE_D",
-                "FIXTURE_E",
-                "FIXTURE_F",
-                "FIXTURE_G",
-            ],
-        );
+        let keys = vec!["FIXTURE_KEY"; PRESETS.len()];
+        let mut io = Script::new(&[], &keys);
         wizard(
             t.path(),
             &t.path().join("home"),
@@ -557,9 +581,12 @@ mod tests {
         .unwrap();
         let r = config::read(&t.path().join("providers.json")).unwrap();
         let catalog = config::catalog(&r).unwrap();
-        assert_eq!(catalog.len(), 36);
+        assert_eq!(catalog.len(), 139);
         for m in catalog {
-            if m.id.starts_with("openai/") {
+            if m.id.starts_with("openai/")
+                || m.id.starts_with("moonshot/")
+                || crate::bundled::chat_only(m.p["baseURL"].as_str().unwrap())
+            {
                 assert!(config::anthropic(&m.p).unwrap().is_none());
             } else {
                 assert!(config::anthropic(&m.p).unwrap().is_some());
@@ -630,7 +657,7 @@ mod tests {
     fn no_key_means_no_provider_or_client_configuration() {
         let t = tempfile::tempdir().unwrap();
         let h = t.path().join("home");
-        let mut io = Script::new(&[""], &["", "", "", "", "", "", ""]);
+        let mut io = Script::new(&[""], &vec![""; PRESETS.len()]);
         wizard(t.path(), &h, None, false, &mut io).unwrap();
         assert!(needs_setup(t.path()).unwrap());
         assert!(!h.exists());
@@ -639,7 +666,7 @@ mod tests {
     #[test]
     fn invalid_input_retries_without_saving_or_printing_it() {
         let t = tempfile::tempdir().unwrap();
-        let mut io = Script::new(&["8", "4"], &["BAD FIXTURE", "VALID_FIXTURE"]);
+        let mut io = Script::new(&["999", "4"], &["BAD FIXTURE", "VALID_FIXTURE"]);
         wizard(t.path(), &t.path().join("home"), None, false, &mut io).unwrap();
         assert_eq!(
             std::fs::read(t.path().join("keys/local-deepseek.key")).unwrap(),
