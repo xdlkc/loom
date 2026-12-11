@@ -36,11 +36,14 @@ cargo build --release --locked
 loom console                          # 打开网页工作台 http://loom.localhost:4320/
 loom app                              # 构建并打开 macOS 原生应用 ~/Applications/Loom.app
 loom doctor --ping                    # 检查权限、客户端同步状态与单 Token 连通性
+loom models                           # 离线列出已配置的供应商和网关模型
 loom update                           # 拉取 main 编译并平滑重启，原配置与密钥不变
 loom --version                        # 包版本、Git 提交和 UTC 构建时间
 ```
 
 控制台页脚显示运行中服务的构建。如果和命令行不一致，请核对安装的服务，更新后刷新已打开的网页。无 Git 元数据的源码归档会显示「提交未知」。提交号标识源码 checkout 的 HEAD，不包含未提交的改动。
+
+`loom models [PROVIDER] [--json]` 直接读取本机供应商配置，无需启动网关。命令列出全部已配置的供应商、启用状态和 Key 保存状态，模型清单与 `GET /v1/models` 一致，包含内置模型。已停用的供应商显示空模型清单。可按路由前缀或配置 ID 筛选（例如 `loom models deepseek`）。`--json` 输出 `providers` 数组，包含模型 ID、上下文窗口和最大输出 Token 数。未知的数值在文本中显示为 `-`，在 JSON 中为 `null`。命令不会输出 Key 内容。
 
 ---
 

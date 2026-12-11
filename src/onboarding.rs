@@ -307,6 +307,7 @@ pub async fn print_summary(d: &Path) -> Result<()> {
     );
     println!("\n常用命令：");
     println!("  loom add            选择预设厂商并粘贴 API Key");
+    println!("  loom models         离线查看已配置的厂商和模型");
     println!("  loom doctor --ping  全面检查配置并实测上游连通性");
     println!("  loom console        打开本机可视化工作台（浏览器）");
     if cfg!(target_os = "macos") {

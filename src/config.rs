@@ -179,6 +179,7 @@ pub fn anthropic_bearer(p: &Value) -> bool {
 #[derive(Clone, Debug)]
 pub struct Model {
     pub id: String,
+    pub provider_id: String,
     pub p: Value,
     pub m: Value,
 }
@@ -262,6 +263,7 @@ pub fn catalog(r: &Value) -> Result<Vec<Model>> {
             }
             out.push(Model {
                 id,
+                provider_id: pid.clone(),
                 p: p.clone(),
                 m: m.clone(),
             });
@@ -616,6 +618,7 @@ mod tests {
     fn explicit_pi_compat_and_level_overrides_survive_sync() {
         let m = Model {
             id: "custom/deepseek-flash".into(),
+            provider_id: "custom".into(),
             p: json!({"baseURL":"https://api.deepseek.com","piCompat":{"supportsUsageInStreaming":false,"thinkingFormat":"zai"}}),
             m: json!({"id":"deepseek-flash","reasoning":true,"compat":{"thinkingFormat":"deepseek","supportsReasoningEffort":false},"thinkingLevelMap":{"off":null,"medium":"max"}}),
         };
@@ -707,6 +710,7 @@ mod tests {
 
         let reasoning_m = Model {
             id: "openai/gpt-5.4-mini".into(),
+            provider_id: "local-openai".into(),
             p: json!({"baseURL":"https://api.openai.com/v1"}),
             m: json!({"id":"gpt-5.4-mini","reasoning":true}),
         };
@@ -727,6 +731,7 @@ mod tests {
 
         let plain_m = Model {
             id: "openai/gpt-4.1-mini".into(),
+            provider_id: "local-openai".into(),
             p: json!({"baseURL":"https://api.openai.com/v1"}),
             m: json!({"id":"gpt-4.1-mini","reasoning":false}),
         };
@@ -746,6 +751,7 @@ mod tests {
         // Explicit piCompat / compat overrides still win.
         let override_m = Model {
             id: "openai/custom".into(),
+            provider_id: "local-openai".into(),
             p: json!({"baseURL":"https://api.openai.com/v1","piCompat":{"maxTokensField":"max_tokens","supportsDeveloperRole":false}}),
             m: json!({"id":"custom","reasoning":true,"compat":{"maxTokensField":"max_completion_tokens"}}),
         };
