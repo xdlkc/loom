@@ -3,11 +3,12 @@ use crate::config::Result;
 use serde_json::Value;
 use std::sync::LazyLock;
 
-const CATALOGS: [&str; 4] = [
+const CATALOGS: [&str; 5] = [
     include_str!("../catalog/zenmux.json"),
     include_str!("../catalog/glm.json"),
     include_str!("../catalog/kimi.json"),
     include_str!("../catalog/openai.json"),
+    include_str!("../catalog/qwen-token.json"),
 ];
 
 // Parsed once; catalog lookups (including on request routing) do not fetch or parse remote data.
@@ -25,7 +26,8 @@ fn compatible(base: &str) -> Option<&'static Value> {
 }
 
 pub fn chat_only(base: &str) -> bool {
-    compatible(base).is_some_and(|e| e["chatOnly"] == true)
+    crate::config::is_bailian_token_plan(base)
+        || compatible(base).is_some_and(|e| e["chatOnly"] == true)
 }
 
 pub fn models_for_base(base: &str) -> Result<Vec<Value>> {

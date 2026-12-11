@@ -76,6 +76,12 @@ Loom embeds the public JSON files in [catalog/](../catalog), including the curat
 - A preset matches the exact configured upstream base URL (allowing only trailing slash differences). Separate account plans and endpoints remain independent. A preset cannot change the key of an existing route with the same prefix but a different base URL.
 - The snapshot requires no runtime catalog network request. Update it through source review, not through automatic activation of all upstream model entries. Presets marked `chatOnly` expose Chat Completions; they do not advertise native `/u/v1` capabilities. A vendor may offer additional APIs outside the verified scope of Loom's preset.
 
+### BaiLian Token Plan
+
+Run `loom add qwen-token` or use the matching console preset. It accepts a Token Plan `sk-sp-` key for the Beijing endpoint pair. `qwen` (metered) and `qwen-coding` use different credentials and base URLs. The [offline catalog](../catalog/qwen-token.json) lists a subset shared by personal and team plans. The Qwen4 Max output cap defaults to the 131,072 token non-thinking limit so requests work in either mode. Actual model access depends on the subscription.
+
+OpenAI Chat Completions and Anthropic Messages use the Token Plan key; no unified media, tool-service or metered fallback is advertised. Keep this configuration to interactive developer tools as required by the [Token Plan usage policy](https://help.aliyun.com/zh/model-studio/token-plan-permissions-and-usage).
+
 ### Central Configuration & Service Commands
 
 Default data directory locations (override via `--data-dir <path>` or `MODEL_HUB_DATA_DIR`):

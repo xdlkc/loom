@@ -347,6 +347,18 @@ pub const PRESETS: &[PresetInfo] = &[
         pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
         models: &[],
     },
+    PresetInfo {
+        id: "qwen-token",
+        name: "阿里云百炼 · Token Plan",
+        base: config::BAILIAN_TOKEN_PLAN,
+        billing: "百炼 Token Plan Credits（个人版 / 团队版）",
+        key_hint: "Token Plan 专属 API Key（sk-sp- 开头）",
+        docs_url: "https://help.aliyun.com/zh/model-studio/use-chat-client-or-development-tool/",
+        key_url: "https://bailian.console.aliyun.com/",
+        region_hint: "华北 2（北京）",
+        pitfall_hint: "仅用于交互式编程或智能体工具。按量及 Coding Plan 的 Key 不通用。",
+        models: &[],
+    },
 ];
 
 pub fn models_json(ids: &[(&str, &str)], reasoning: bool) -> Value {
@@ -926,6 +938,7 @@ pub fn upsert_preset(
     if let Some(key) = trimmed_key {
         validate_key(key)
             .map_err(|_| "API Key 格式无效：仅允许可见 ASCII 字符，且不能包含引号或反斜杠。")?;
+        config::validate_bailian_plan_key(preset.base, key)?;
     }
 
     let existing = matches.first().cloned();
@@ -1066,6 +1079,7 @@ pub fn upsert_custom(data: &Path, home: &Path, gateway_port: u16, req: &Value) -
     if let Some(key) = trimmed_key {
         validate_key(key)
             .map_err(|_| "API Key 格式无效：仅允许可见 ASCII 字符，且不能包含引号或反斜杠。")?;
+        config::validate_bailian_plan_key(&base_url, key)?;
     }
 
     let edit_pid = req["provider_id"]
@@ -1080,6 +1094,11 @@ pub fn upsert_custom(data: &Path, home: &Path, gateway_port: u16, req: &Value) -
             .cloned()
             .ok_or("未找到要修改的供应商配置。")?;
         let key_path = PathBuf::from(existing["keyFile"].as_str().ok_or("keyFile required")?);
+        if trimmed_key.is_none()
+            && let Ok(key) = fs::read_to_string(&key_path)
+        {
+            config::validate_bailian_plan_key(&base_url, &key)?;
+        }
         let mut updated = existing;
         updated["prefix"] = json!(prefix);
         updated["name"] = json!(name);
@@ -1229,6 +1248,7 @@ pub fn update_provider(data: &Path, home: &Path, gateway_port: u16, req: &Value)
     {
         validate_key(key)
             .map_err(|_| "API Key 格式无效：仅允许可见 ASCII 字符，且不能包含引号或反斜杠。")?;
+        config::validate_bailian_plan_key(provider["baseURL"].as_str().unwrap_or_default(), key)?;
         let key_path = PathBuf::from(provider["keyFile"].as_str().ok_or("keyFile required")?);
         config::backup(&key_path, &data)?;
         config::write(&key_path, key.as_bytes())?;
@@ -1344,6 +1364,13 @@ pub async fn verify_provider(
             }));
         }
     };
+
+    if let Err(err) = config::validate_bailian_plan_key(&base_url, &upstream_key) {
+        return Ok(json!({
+            "ok": false, "provider_id": pid, "model": target_model,
+            "category": "key_plan_mismatch", "message": err.to_string()
+        }));
+    }
 
     let mut builder = network::client_builder()
         .no_proxy()
@@ -1700,6 +1727,67 @@ pub async fn run_doctor(
 mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::post};
+
+    #[tokio::test]
+    async fn bailian_token_plan_appears_separately_and_rejects_mixed_billing_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        let home = d.path().join("home");
+        assert!(
+            upsert_preset(
+                &data,
+                &home,
+                4319,
+                "qwen-token",
+                Some("sk-wallet-test"),
+                None
+            )
+            .is_err()
+        );
+        for preset in ["qwen", "qwen-coding"] {
+            assert!(
+                upsert_preset(&data, &home, 4319, preset, Some("sk-sp-SYNTHETIC"), None).is_err()
+            );
+        }
+        let registry = config::read(&data.join("providers.json")).unwrap();
+        assert!(registry["providers"].as_object().unwrap().is_empty());
+        upsert_preset(
+            &data,
+            &home,
+            4319,
+            "qwen-token",
+            Some("sk-sp-SYNTHETIC"),
+            None,
+        )
+        .unwrap();
+        let snapshot = setup_snapshot(&data, &home, 4319, None).await.unwrap();
+        let p = &snapshot["providers"][0];
+        assert_eq!(p["preset_id"], "qwen-token");
+        assert_eq!(p["base_url"], config::BAILIAN_TOKEN_PLAN);
+        assert_eq!(p["anthropic_supported"], true);
+        assert_eq!(p["active_model_count"], 6);
+        assert!(!snapshot.to_string().contains("sk-sp-SYNTHETIC"));
+        assert!(
+            update_provider(
+                &data,
+                &home,
+                4319,
+                &json!({
+                    "provider_id":"local-qwen-token","api_key":"sk-ordinary"
+                })
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(data.join("keys/local-qwen-token.key")).unwrap(),
+            "sk-sp-SYNTHETIC"
+        );
+        for file in [".pi/agent/models.json", ".config/opencode/opencode.json"] {
+            let output = fs::read_to_string(home.join(file)).unwrap();
+            assert!(output.contains("qwen-token/qwen4-max"));
+            assert!(!output.contains("sk-sp-SYNTHETIC"));
+        }
+    }
 
     #[test]
     fn a_preset_cannot_rotate_the_key_for_another_endpoint_with_the_same_prefix() {

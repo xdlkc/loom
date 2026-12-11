@@ -59,7 +59,9 @@ loom --version                        # 包版本、Git 提交和 UTC 构建时�
 | 6 | `longcat` | LongCat 美团开放平台 | LongCat API Key | `LongCat-2.5` |
 | 7 | `openai` | OpenAI 官方 API | 平台 API Key（`sk-...`） | `gpt-5.4-mini`、`gpt-5.4`、`gpt-6.2-sol` + 公共目录 |
 
-目前共有 24 个厂商预设。新增阿里云百炼（国内按量 / Coding Plan）、火山方舟 Coding Plan、Moonshot 开放平台、Z.ai 国际 Coding Plan、硅基流动国内、小米 MiMo、Gemini API、xAI、OpenRouter、Groq、Mistral、Cerebras、Together、Fireworks、OpenCode Go 和 Ollama Cloud。完整清单见[按端点划分的模型目录](catalog/compatible.json)。可运行 `loom add qwen-coding mimo openrouter` 或在网页控制台选配，`loom models --json` 只列出已经配置的通道。
+目前共有 25 个厂商预设。新增阿里云百炼（国内按量 / Coding Plan）、火山方舟 Coding Plan、Moonshot 开放平台、Z.ai 国际 Coding Plan、硅基流动国内、小米 MiMo、Gemini API、xAI、OpenRouter、Groq、Mistral、Cerebras、Together、Fireworks、OpenCode Go 和 Ollama Cloud。完整清单见[按端点划分的模型目录](catalog/compatible.json)。可运行 `loom add qwen-coding mimo openrouter` 或在网页控制台选配，`loom models --json` 只列出已经配置的通道。
+
+百炼 Token Plan 用 `loom add qwen-token`，只需输入套餐专用的 `sk-sp-` Key。内置[离线文本及图像理解模型清单](catalog/qwen-token.json)，支持 OpenAI Chat Completions 和 Anthropic Messages，用于交互式工具，不适用于脚本、批量任务或应用后端。与按量 `qwen`、Coding Plan `qwen-coding` 分开。
 
 新增预设以 OpenAI 兼容聊天为主，不接管厂商 OAuth、网页订阅登录，也不代表账号一定有模型权限。原有厂商专用能力保持不变。自定义 HTTPS 端点仍使用 `loom add --custom`。Hermes 可把 Loom 配成自定义 OpenAI 兼容后端；Loom 不会自动修改 Hermes 配置。
 
