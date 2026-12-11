@@ -1229,6 +1229,14 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         Ok(v) => v,
         Err(_) => return recorded_error(&mut trace, native, 503, "PROVIDER_KEY_UNAVAILABLE"),
     };
+    if config::validate_bailian_plan_key(
+        provider["baseURL"].as_str().unwrap_or_default(),
+        &upstream_key,
+    )
+    .is_err()
+    {
+        return recorded_error(&mut trace, native, 400, "BAILIAN_KEY_PLAN_MISMATCH");
+    }
     let (client, proxy_configured) = match build_http_client(&registry) {
         Ok(v) => v,
         Err((code, None)) => return recorded_error(&mut trace, native, 503, code),
@@ -1572,6 +1580,110 @@ mod tests {
             401
         );
     }
+    #[tokio::test]
+    async fn bailian_token_plan_routes_both_protocols_with_the_same_isolated_key() {
+        let d = tempfile::tempdir().unwrap();
+        config::init(d.path()).unwrap();
+        let keyfile = d.path().join("upstream.key");
+        config::write(&keyfile, b"sk-sp-UPSTREAM_FIXTURE").unwrap();
+        let provider = json!({"prefix":"qwen-token","enabled":true,
+            "baseURL":config::BAILIAN_TOKEN_PLAN,"keyFile":keyfile,"models":[]});
+        let coding_key = d.path().join("coding.key");
+        config::write(&coding_key, b"sk-sp-CODING_FIXTURE").unwrap();
+        config::save(
+            &d.path().join("providers.json"),
+            &json!({"providers":{
+                "local-qwen-token":provider,
+                "local-qwen-coding":{"prefix":"qwen-coding","enabled":true,
+                    "baseURL":"https://coding.dashscope.aliyuncs.com/v1",
+                    "keyFile":coding_key,"models":[]}
+            }}),
+        )
+        .unwrap();
+        assert_eq!(
+            build_upstream_url(config::BAILIAN_TOKEN_PLAN, "chat/completions", None).unwrap(),
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+        );
+        assert_eq!(
+            config::anthropic(&provider).unwrap().unwrap(),
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1/messages"
+        );
+        let upstream = Router::new().route(
+            "/",
+            post(|h: HeaderMap, Json(v): Json<Value>| async move {
+                let want_key = match v["model"].as_str() {
+                    Some("qwen4-max") => "Bearer sk-sp-UPSTREAM_FIXTURE",
+                    Some("qwen3.7-plus") => "Bearer sk-sp-CODING_FIXTURE",
+                    _ => panic!("unexpected fixture model"),
+                };
+                assert_eq!(header(&h, "authorization"), Some(want_key));
+                assert_eq!(header(&h, "x-api-key"), None);
+                assert_eq!(v["max_tokens"], 256);
+                Json(json!({"id":"fixture"}))
+            }),
+        );
+        let bind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = bind.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(bind, upstream).await.unwrap() });
+        let app = router(App {
+            telemetry: None,
+            upstream_override: Some(format!("http://{addr}/")),
+            dir: d.path().into(),
+            port: 4319,
+            permits: Arc::new(tokio::sync::Semaphore::new(8)),
+        });
+        let token = std::fs::read_to_string(d.path().join("hub.key")).unwrap();
+        let req = |uri: &str, model: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "localhost:4319")
+                .header("authorization", format!("Bearer {}", token.trim()))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model":model,"input":"fixture",
+                "messages":[{"role":"user","content":"fixture"}],"max_tokens":256})
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        for uri in ["/v1/chat/completions", "/v1/messages"] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(req(uri, "qwen-token/qwen4-max"))
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        }
+        assert_eq!(
+            app.clone()
+                .oneshot(req("/u/v1/speech", "qwen-token/qwen4-max"))
+                .await
+                .unwrap()
+                .status(),
+            501
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(req("/v1/chat/completions", "qwen-coding/qwen3.7-plus"))
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        config::write(&keyfile, b"sk-ORDINARY_FIXTURE").unwrap();
+        assert_eq!(
+            app.oneshot(req("/v1/chat/completions", "qwen-token/qwen4-max"))
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        task.abort();
+    }
+
     #[tokio::test]
     async fn compatible_catalog_routes_namespaced_models_without_leaking_hub_auth() {
         let d = tempfile::tempdir().unwrap();
