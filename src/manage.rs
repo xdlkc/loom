@@ -1729,7 +1729,7 @@ mod tests {
     use axum::{Json, Router, http::StatusCode, routing::post};
 
     #[tokio::test]
-    async fn bailian_token_plan_appears_separately_and_rejects_mixed_billing_keys() {
+    async fn bailian_token_plan_rejects_wallet_key_without_breaking_coding_plan() {
         let d = tempfile::tempdir().unwrap();
         let data = d.path().join("data");
         let home = d.path().join("home");
@@ -1744,11 +1744,6 @@ mod tests {
             )
             .is_err()
         );
-        for preset in ["qwen", "qwen-coding"] {
-            assert!(
-                upsert_preset(&data, &home, 4319, preset, Some("sk-sp-SYNTHETIC"), None).is_err()
-            );
-        }
         let registry = config::read(&data.join("providers.json")).unwrap();
         assert!(registry["providers"].as_object().unwrap().is_empty());
         upsert_preset(
@@ -1781,6 +1776,29 @@ mod tests {
         assert_eq!(
             fs::read_to_string(data.join("keys/local-qwen-token.key")).unwrap(),
             "sk-sp-SYNTHETIC"
+        );
+        // Both plans issue sk-sp- keys, and their provider records must stay independent.
+        upsert_preset(
+            &data,
+            &home,
+            4319,
+            "qwen-coding",
+            Some("sk-sp-CODING_FIXTURE"),
+            None,
+        )
+        .unwrap();
+        let registry = config::read(&data.join("providers.json")).unwrap();
+        assert_eq!(
+            registry["providers"]["local-qwen-coding"]["baseURL"],
+            "https://coding.dashscope.aliyuncs.com/v1"
+        );
+        assert_eq!(
+            registry["providers"]["local-qwen-token"]["baseURL"],
+            config::BAILIAN_TOKEN_PLAN
+        );
+        assert_eq!(
+            fs::read_to_string(data.join("keys/local-qwen-coding.key")).unwrap(),
+            "sk-sp-CODING_FIXTURE"
         );
         for file in [".pi/agent/models.json", ".config/opencode/opencode.json"] {
             let output = fs::read_to_string(home.join(file)).unwrap();

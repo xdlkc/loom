@@ -145,26 +145,16 @@ pub fn is_bailian_token_plan(base: &str) -> bool {
     base.trim_end_matches('/') == BAILIAN_TOKEN_PLAN
 }
 
-// Keep this check scoped to Aliyun's own endpoints. It is not a validator for
-// arbitrary custom proxies or other vendors' keys.
+// Check the Token Plan key's documented shape only on the Token Plan endpoint.
+// Coding Plan keys can also start with sk-sp-; format alone cannot identify the plan.
 pub fn validate_bailian_plan_key(base: &str, key: &str) -> Result<()> {
-    let Ok(url) = reqwest::Url::parse(base) else {
-        return Ok(());
-    };
-    let Some(host) = url.host_str() else {
-        return Ok(());
-    };
-    let token_plan_key = key.trim().strip_prefix("sk-sp-");
-    if host == BAILIAN_TOKEN_HOST {
-        if !token_plan_key.is_some_and(|s| !s.is_empty()) {
-            return Err("百炼 Token Plan 需要 sk-sp- 开头的专属 API Key。".into());
-        }
-    } else if token_plan_key.is_some()
-        && (host == "dashscope.aliyuncs.com"
-            || host.ends_with(".dashscope.aliyuncs.com")
-            || host.ends_with(".maas.aliyuncs.com"))
+    if reqwest::Url::parse(base).is_ok_and(|u| u.host_str() == Some(BAILIAN_TOKEN_HOST))
+        && !key
+            .trim()
+            .strip_prefix("sk-sp-")
+            .is_some_and(|s| !s.is_empty())
     {
-        return Err("百炼 Token Plan Key 不能用于按量或 Coding Plan；请选择 qwen-token。".into());
+        return Err("百炼 Token Plan 需要套餐专属 API Key（sk-sp-）；同前缀不代表同套餐。".into());
     }
     Ok(())
 }

@@ -1588,10 +1588,15 @@ mod tests {
         config::write(&keyfile, b"sk-sp-UPSTREAM_FIXTURE").unwrap();
         let provider = json!({"prefix":"qwen-token","enabled":true,
             "baseURL":config::BAILIAN_TOKEN_PLAN,"keyFile":keyfile,"models":[]});
+        let coding_key = d.path().join("coding.key");
+        config::write(&coding_key, b"sk-sp-CODING_FIXTURE").unwrap();
         config::save(
             &d.path().join("providers.json"),
             &json!({"providers":{
-                "local-qwen-token":provider
+                "local-qwen-token":provider,
+                "local-qwen-coding":{"prefix":"qwen-coding","enabled":true,
+                    "baseURL":"https://coding.dashscope.aliyuncs.com/v1",
+                    "keyFile":coding_key,"models":[]}
             }}),
         )
         .unwrap();
@@ -1606,12 +1611,13 @@ mod tests {
         let upstream = Router::new().route(
             "/",
             post(|h: HeaderMap, Json(v): Json<Value>| async move {
-                assert_eq!(
-                    header(&h, "authorization"),
-                    Some("Bearer sk-sp-UPSTREAM_FIXTURE")
-                );
+                let want_key = match v["model"].as_str() {
+                    Some("qwen4-max") => "Bearer sk-sp-UPSTREAM_FIXTURE",
+                    Some("qwen3.7-plus") => "Bearer sk-sp-CODING_FIXTURE",
+                    _ => panic!("unexpected fixture model"),
+                };
+                assert_eq!(header(&h, "authorization"), Some(want_key));
                 assert_eq!(header(&h, "x-api-key"), None);
-                assert_eq!(v["model"], "qwen4-max");
                 assert_eq!(v["max_tokens"], 256);
                 Json(json!({"id":"fixture"}))
             }),
@@ -1627,7 +1633,7 @@ mod tests {
             permits: Arc::new(tokio::sync::Semaphore::new(8)),
         });
         let token = std::fs::read_to_string(d.path().join("hub.key")).unwrap();
-        let req = |uri: &str| {
+        let req = |uri: &str, model: &str| {
             Request::builder()
                 .method("POST")
                 .uri(uri)
@@ -1635,26 +1641,41 @@ mod tests {
                 .header("authorization", format!("Bearer {}", token.trim()))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"model":"qwen-token/qwen4-max","input":"fixture",
+                    json!({"model":model,"input":"fixture",
                 "messages":[{"role":"user","content":"fixture"}],"max_tokens":256})
                     .to_string(),
                 ))
                 .unwrap()
         };
         for uri in ["/v1/chat/completions", "/v1/messages"] {
-            assert_eq!(app.clone().oneshot(req(uri)).await.unwrap().status(), 200);
+            assert_eq!(
+                app.clone()
+                    .oneshot(req(uri, "qwen-token/qwen4-max"))
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
         }
         assert_eq!(
             app.clone()
-                .oneshot(req("/u/v1/speech"))
+                .oneshot(req("/u/v1/speech", "qwen-token/qwen4-max"))
                 .await
                 .unwrap()
                 .status(),
             501
         );
+        assert_eq!(
+            app.clone()
+                .oneshot(req("/v1/chat/completions", "qwen-coding/qwen3.7-plus"))
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
         config::write(&keyfile, b"sk-ORDINARY_FIXTURE").unwrap();
         assert_eq!(
-            app.oneshot(req("/v1/chat/completions"))
+            app.oneshot(req("/v1/chat/completions", "qwen-token/qwen4-max"))
                 .await
                 .unwrap()
                 .status(),
