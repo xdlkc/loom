@@ -30,6 +30,14 @@ impl Input for Terminal {
     }
 }
 
+fn preset_ids() -> String {
+    PRESETS
+        .iter()
+        .map(|p| p.id)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn selection(s: &str) -> Result<Vec<usize>> {
     if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("all") || s.trim() == "全部" {
         return Ok((0..PRESETS.len()).collect());
@@ -73,7 +81,10 @@ pub fn configure(d: &Path, requested: &[String], custom: bool) -> Result<()> {
         None
     } else {
         let chosen = selection(&requested.join(",")).map_err(|_| {
-            eprintln!("供应商可选：zenmux / glm / minimax / deepseek / kimi / longcat / openai；其他供应商用 loom add --custom。");
+            eprintln!(
+                "供应商可选：{}；其他供应商用 loom add --custom。",
+                preset_ids()
+            );
             "unknown provider"
         })?;
         Some(chosen)
@@ -378,7 +389,8 @@ pub async fn interactive_menu(d: &Path) -> Result<()> {
 
         println!("\n请选择操作：");
         println!(
-            "  1. 配置 / 更新预设模型厂商 Key（ZenMux / GLM / MiniMax / DeepSeek / Kimi / LongCat / OpenAI）"
+            "  1. 配置 / 更新预设模型厂商 Key（{} 个预设，含 Qwen、Moonshot、OpenRouter 与 Coding Plan）",
+            PRESETS.len()
         );
         println!("  2. 添加自定义 HTTPS 兼容厂商");
         println!("  3. 运行环境诊断与真实连通性测试 (doctor --ping)");
@@ -486,6 +498,25 @@ mod tests {
         for bad in ["999", "1,unknown", "0,1", ","] {
             assert!(selection(bad).is_err());
         }
+    }
+    #[test]
+    fn every_preset_id_is_selectable_by_name_or_number() {
+        for (index, preset) in PRESETS.iter().enumerate() {
+            assert_eq!(selection(preset.id).unwrap(), vec![index]);
+            assert_eq!(
+                selection(&preset.id.to_ascii_uppercase()).unwrap(),
+                vec![index]
+            );
+            assert_eq!(selection(&(index + 1).to_string()).unwrap(), vec![index]);
+        }
+        assert_eq!(
+            preset_ids(),
+            PRESETS
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        );
     }
     #[test]
     fn default_flow_only_asks_for_selection_and_keys_skips_empty_and_syncs() {
