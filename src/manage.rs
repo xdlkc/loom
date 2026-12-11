@@ -143,6 +143,210 @@ pub const PRESETS: &[PresetInfo] = &[
             ("gpt-6.2-sol", "GPT-6.2 Sol"),
         ],
     },
+    PresetInfo {
+        id: "qwen",
+        name: "阿里云百炼 · 国内按量",
+        base: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        billing: "平台 API 额度",
+        key_hint: "百炼按量 API Key",
+        docs_url: "https://www.alibabacloud.com/help/en/model-studio/models",
+        key_url: "https://bailian.console.aliyun.com/",
+        region_hint: "国内端点",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "qwen-coding",
+        name: "阿里云百炼 · 国内 Coding Plan",
+        base: "https://coding.dashscope.aliyuncs.com/v1",
+        billing: "订阅套餐",
+        key_hint: "百炼 Coding Plan 专属 Key",
+        docs_url: "https://help.aliyun.com/zh/model-studio/coding-plan",
+        key_url: "https://bailian.console.aliyun.com/",
+        region_hint: "国内端点",
+        pitfall_hint: "套餐与按量 Key 不通用。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "ark-coding",
+        name: "火山引擎方舟 · Coding Plan",
+        base: "https://ark.cn-beijing.volces.com/api/coding/v3",
+        billing: "订阅套餐",
+        key_hint: "方舟 Coding Plan 专属 Key",
+        docs_url: "https://www.volcengine.com/docs/82379/1928261",
+        key_url: "https://console.volcengine.com/ark",
+        region_hint: "国内端点",
+        pitfall_hint: "套餐与按量 Key 不通用。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "moonshot",
+        name: "Moonshot · 国内开放平台",
+        base: "https://api.moonshot.cn/v1",
+        billing: "平台 API 额度",
+        key_hint: "Moonshot 开放平台 Key",
+        docs_url: "https://platform.kimi.com/docs/api/chat",
+        key_url: "https://platform.kimi.com/console/api-keys",
+        region_hint: "国内端点",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "zai-coding",
+        name: "Z.ai · 国际 Coding Plan",
+        base: "https://api.z.ai/api/coding/paas/v4",
+        billing: "订阅套餐",
+        key_hint: "Z.ai 国际 Coding Plan Key",
+        docs_url: "https://docs.z.ai/devpack/overview",
+        key_url: "https://z.ai/manage-apikey/apikey-list",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "套餐与按量 Key 不通用。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "siliconflow",
+        name: "硅基流动 · 国内",
+        base: "https://api.siliconflow.cn/v1",
+        billing: "平台 API 额度",
+        key_hint: "硅基流动国内 API Key",
+        docs_url: "https://cloud.siliconflow.com/models",
+        key_url: "https://cloud.siliconflow.cn/",
+        region_hint: "国内端点",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "mimo",
+        name: "小米 MiMo · 开放平台",
+        base: "https://api.xiaomimimo.com/v1",
+        billing: "平台 API 额度",
+        key_hint: "小米 MiMo API Key",
+        docs_url: "https://platform.xiaomimimo.com/#/docs",
+        key_url: "https://platform.xiaomimimo.com/",
+        region_hint: "国内端点",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "gemini",
+        name: "Google Gemini · API",
+        base: "https://generativelanguage.googleapis.com/v1beta/openai",
+        billing: "平台 API 额度",
+        key_hint: "Google AI Studio Gemini API Key",
+        docs_url: "https://ai.google.dev/gemini-api/docs/models",
+        key_url: "https://aistudio.google.com/apikey",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "xai",
+        name: "xAI · API",
+        base: "https://api.x.ai/v1",
+        billing: "平台 API 额度",
+        key_hint: "xAI API Key",
+        docs_url: "https://docs.x.ai/docs/models",
+        key_url: "https://console.x.ai/",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "openrouter",
+        name: "OpenRouter",
+        base: "https://openrouter.ai/api/v1",
+        billing: "平台 API 额度",
+        key_hint: "OpenRouter API Key",
+        docs_url: "https://openrouter.ai/models",
+        key_url: "https://openrouter.ai/settings/keys",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "groq",
+        name: "GroqCloud",
+        base: "https://api.groq.com/openai/v1",
+        billing: "平台 API 额度",
+        key_hint: "GroqCloud API Key",
+        docs_url: "https://console.groq.com/docs/models",
+        key_url: "https://console.groq.com/keys",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "mistral",
+        name: "Mistral AI",
+        base: "https://api.mistral.ai/v1",
+        billing: "平台 API 额度",
+        key_hint: "Mistral La Plateforme API Key",
+        docs_url: "https://docs.mistral.ai/getting-started/models/",
+        key_url: "https://console.mistral.ai/",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "cerebras",
+        name: "Cerebras Inference",
+        base: "https://api.cerebras.ai/v1",
+        billing: "平台 API 额度",
+        key_hint: "Cerebras Inference API Key",
+        docs_url: "https://inference-docs.cerebras.ai/models/overview",
+        key_url: "https://cloud.cerebras.ai/",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "together",
+        name: "Together AI",
+        base: "https://api.together.xyz/v1",
+        billing: "平台 API 额度",
+        key_hint: "Together AI API Key",
+        docs_url: "https://docs.together.ai/docs/serverless-models",
+        key_url: "https://api.together.ai/",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "fireworks",
+        name: "Fireworks AI",
+        base: "https://api.fireworks.ai/inference/v1",
+        billing: "平台 API 额度",
+        key_hint: "Fireworks AI API Key",
+        docs_url: "https://fireworks.ai/docs/",
+        key_url: "https://app.fireworks.ai/",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "opencode-go",
+        name: "OpenCode Go",
+        base: "https://opencode.ai/inference/go/openai/v1",
+        billing: "订阅套餐",
+        key_hint: "OpenCode Go 套餐 API Key",
+        docs_url: "https://opencode.ai/v2/docs/console/go/",
+        key_url: "https://opencode.ai/auth",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "套餐与按量 Key 不通用。",
+        models: &[],
+    },
+    PresetInfo {
+        id: "ollama-cloud",
+        name: "Ollama Cloud",
+        base: "https://ollama.com/v1",
+        billing: "平台 API 额度",
+        key_hint: "Ollama Cloud API Key",
+        docs_url: "https://docs.ollama.com/cloud",
+        key_url: "https://ollama.com/settings/keys",
+        region_hint: "海外平台 · 按需配置代理",
+        pitfall_hint: "使用此平台的 API Key，模型权限以账户为准。",
+        models: &[],
+    },
 ];
 
 pub fn models_json(ids: &[(&str, &str)], reasoning: bool) -> Value {
@@ -161,8 +365,14 @@ pub fn models_json(ids: &[(&str, &str)], reasoning: bool) -> Value {
 }
 
 pub fn preset_provider(p: &PresetInfo, key: &Path) -> Value {
-    let models = if p.id == "openai" {
-        let catalog = bundled::models_for_base(p.base).unwrap_or_default();
+    let catalog = bundled::models_for_base(p.base).expect("valid bundled preset catalog");
+    let models = if p.models.is_empty() {
+        // Keep only a default in the local file; the remaining entries are bundled,
+        // so future catalog refreshes do not pin stale descriptors in providers.json.
+        json!([catalog
+            .first()
+            .expect("catalog-only preset has a default model")])
+    } else if p.id == "openai" {
         json!(
             p.models
                 .iter()
@@ -192,6 +402,20 @@ pub fn preset_provider(p: &PresetInfo, key: &Path) -> Value {
         value["piCompat"] = json!({"thinkingFormat": "deepseek", "supportsReasoningEffort": false});
     }
     value
+}
+
+pub fn check_preset_endpoint(preset: &PresetInfo, existing: &Value) -> Result<()> {
+    if existing["baseURL"]
+        .as_str()
+        .map(|b| b.trim_end_matches('/'))
+        != Some(preset.base)
+    {
+        return Err(
+            "此厂商标识已用于其他 API 地址。请在模型厂商页编辑现有连接，不能用预设覆盖其 Key。"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn validate_prefix(prefix: &str) -> Result<&str> {
@@ -692,6 +916,10 @@ pub fn upsert_preset(
         .collect();
     if matches.len() > 1 {
         return Err("存在多个同前缀供应商，请在「模型厂商」页按具体条目编辑或更换 Key。".into());
+    }
+
+    if let Some(pid) = matches.first() {
+        check_preset_endpoint(preset, &r["providers"][pid])?;
     }
 
     let trimmed_key = api_key.map(str::trim).filter(|k| !k.is_empty());
@@ -1473,6 +1701,34 @@ mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::post};
 
+    #[test]
+    fn a_preset_cannot_rotate_the_key_for_another_endpoint_with_the_same_prefix() {
+        let d = tempfile::tempdir().unwrap();
+        config::init(d.path()).unwrap();
+        let key = d.path().join("key");
+        config::write(&key, b"ORIGINAL_FIXTURE").unwrap();
+        config::save(
+            &d.path().join("providers.json"),
+            &json!({"providers":{
+                "local-gemini": {"enabled":true,"baseURL":"https://custom.invalid/v1",
+                "keyFile":key,"models":[{"id":"local"}]}
+            }}),
+        )
+        .unwrap();
+        assert!(
+            upsert_preset(
+                d.path(),
+                d.path(),
+                4319,
+                "gemini",
+                Some("NEW_FIXTURE"),
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&key).unwrap(), b"ORIGINAL_FIXTURE");
+    }
+
     #[tokio::test]
     async fn preset_custom_update_delete_lifecycle_is_safe_and_preserves_keys() {
         let t = tempfile::tempdir().unwrap();
@@ -1481,7 +1737,7 @@ mod tests {
 
         let initial = setup_snapshot(&d, &h, 4319, None).await.unwrap();
         assert_eq!(initial["needs_setup"], true);
-        assert_eq!(initial["presets"].as_array().unwrap().len(), 7);
+        assert_eq!(initial["presets"].as_array().unwrap().len(), PRESETS.len());
 
         let res = upsert_preset(&d, &h, 4319, "deepseek", Some("FIXTURE_DS_KEY"), None).unwrap();
         assert_eq!(res["ok"], true);

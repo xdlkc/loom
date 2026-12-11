@@ -1,6 +1,7 @@
 //! Public model additions shipped with Loom; private provider files stay untouched.
 use crate::config::Result;
 use serde_json::Value;
+use std::sync::LazyLock;
 
 const CATALOGS: [&str; 4] = [
     include_str!("../catalog/zenmux.json"),
@@ -8,6 +9,24 @@ const CATALOGS: [&str; 4] = [
     include_str!("../catalog/kimi.json"),
     include_str!("../catalog/openai.json"),
 ];
+
+// Parsed once; catalog lookups (including on request routing) do not fetch or parse remote data.
+static COMPATIBLE: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../catalog/compatible.json"))
+        .expect("valid embedded compatible catalog")
+});
+
+fn compatible(base: &str) -> Option<&'static Value> {
+    COMPATIBLE["catalogs"]
+        .as_array()
+        .expect("embedded catalogs array")
+        .iter()
+        .find(|e| e["baseURL"].as_str() == Some(base.trim_end_matches('/')))
+}
+
+pub fn chat_only(base: &str) -> bool {
+    compatible(base).is_some_and(|e| e["chatOnly"] == true)
+}
 
 pub fn models_for_base(base: &str) -> Result<Vec<Value>> {
     let normalized = base.trim_end_matches('/');
@@ -17,11 +36,22 @@ pub fn models_for_base(base: &str) -> Result<Vec<Value>> {
         if Some(normalized) != catalog["baseURL"].as_str() {
             continue;
         }
+        out.extend(
+            catalog["models"]
+                .as_array()
+                .ok_or("bundled models required")?
+                .iter()
+                .cloned(),
+        );
+    }
+    if let Some(catalog) = compatible(base) {
         for m in catalog["models"]
             .as_array()
-            .ok_or("bundled models required")?
+            .ok_or("compatible models required")?
         {
-            out.push(m.clone());
+            if !out.iter().any(|original| original["id"] == m["id"]) {
+                out.push(m.clone());
+            }
         }
     }
     Ok(out)
@@ -54,12 +84,88 @@ mod tests {
             "keyFile":"FIXTURE_KEY_FILE","models":[{"id":"anthropic/claude-sonnet-5.5"}]}}})
     }
     #[test]
+    fn compatible_catalog_is_offline_and_scoped_to_exact_endpoint() {
+        let entries = COMPATIBLE["catalogs"].as_array().unwrap();
+        let mut bases = std::collections::HashSet::new();
+        for entry in entries {
+            let base = entry["baseURL"].as_str().unwrap();
+            assert_eq!(config::endpoint(base).unwrap(), base);
+            assert!(bases.insert(base));
+            let mut ids = std::collections::HashSet::new();
+            for model in entry["models"].as_array().unwrap() {
+                let id = model["id"].as_str().unwrap();
+                assert!(config::valid_model_id(id) && ids.insert(id));
+                assert!(model["input"].as_array().unwrap().contains(&json!("text")));
+                assert!(model["contextWindow"].as_u64().unwrap() >= 1024);
+                assert!(model["maxTokens"].as_u64().unwrap() >= 1);
+            }
+        }
+        let qwen = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+        let plan = "https://coding.dashscope.aliyuncs.com/v1";
+        assert!(chat_only(qwen));
+        assert!(chat_only(&format!("{plan}/")));
+        assert!(!chat_only(
+            "https://coding.dashscope.aliyuncs.com/different/v1"
+        ));
+        assert!(
+            models_for_base(qwen)
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "qwen4-max")
+        );
+        assert!(
+            !models_for_base(plan)
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "qwen4-max")
+        );
+    }
+
+    #[test]
+    fn compatible_catalog_reaches_pi_and_opencode_without_exporting_provider_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let registry = json!({"providers":{"local-router":{
+            "enabled": true, "prefix":"router",
+            "baseURL":"https://openrouter.ai/api/v1/",
+            "keyFile":"UPSTREAM_PRIVATE_FIXTURE",
+            "models":[{"id":"qwen/qwen4-max","enabled":false}]
+        }}});
+        config::init(d.path()).unwrap();
+        config::save(&d.path().join("providers.json"), &registry).unwrap();
+        config::sync(d.path(), &home).unwrap();
+        let id = "router/anthropic/claude-opus-5.5";
+        let pi = config::read(&home.join(".pi/agent/models.json")).unwrap();
+        let oc = config::read(&home.join(".config/opencode/opencode.json")).unwrap();
+        assert!(
+            pi["providers"]["hub"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == id)
+        );
+        assert!(oc["providers"]["hub"]["models"].get(id).is_some());
+        assert!(
+            oc["providers"]["hub"]["models"]
+                .get("router/qwen/qwen4-max")
+                .is_none()
+        );
+        for exported in [pi, oc] {
+            assert!(!exported.to_string().contains("UPSTREAM_PRIVATE_FIXTURE"));
+        }
+        assert_eq!(
+            config::read(&d.path().join("providers.json")).unwrap(),
+            registry
+        );
+    }
+
+    #[test]
     fn supplements_legacy_registry_without_mutating_it_or_creating_providers() {
         let r = registry();
         let before = r.clone();
         let models = config::catalog(&r).unwrap();
         assert_eq!(r, before);
-        assert_eq!(models.len(), 5);
+        assert_eq!(models.len(), 9);
         assert!(models.iter().any(|m| m.id == "zenmux/meta/muse-wonder-1.0"));
         assert!(!models.iter().any(|m| m.id.contains("clef")));
         for m in models {
@@ -135,7 +241,7 @@ mod tests {
             .filter(|m| m.id.starts_with("glm/"))
             .map(|m| m.id.as_str())
             .collect();
-        assert_eq!(glm_models.len(), 10);
+        assert_eq!(glm_models.len(), 11);
         assert!(!glm_models.contains(&"glm/glm-4.6"));
         for expected in [
             "glm/glm-5.3",
@@ -189,7 +295,7 @@ mod tests {
         });
         let models = config::catalog(&r).unwrap();
         let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids.len(), 7);
+        assert_eq!(ids.len(), 11);
         assert!(!ids.contains(&"openai/gpt-4.1"));
         for expected in [
             "openai/gpt-5.4-mini",

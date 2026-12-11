@@ -1573,6 +1573,70 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn compatible_catalog_routes_namespaced_models_without_leaking_hub_auth() {
+        let d = tempfile::tempdir().unwrap();
+        config::init(d.path()).unwrap();
+        let keyfile = d.path().join("upstream.key");
+        config::write(&keyfile, b"UPSTREAM_FIXTURE").unwrap();
+        config::save(
+            &d.path().join("providers.json"),
+            &json!({"providers":{"local-router":{
+                "prefix":"router","enabled":true,"baseURL":"https://openrouter.ai/api/v1",
+                "keyFile":keyfile,"models":[]
+            }}}),
+        )
+        .unwrap();
+        let upstream = Router::new().route(
+            "/",
+            post(|h: HeaderMap, Json(v): Json<Value>| async move {
+                assert_eq!(header(&h, "authorization"), Some("Bearer UPSTREAM_FIXTURE"));
+                assert_eq!(v["model"], "anthropic/claude-opus-5.5");
+                assert_eq!(v["messages"][0]["content"], "fixture");
+                assert!(v["tools"].is_array());
+                Json(json!({"id":"fixture","choices":[]}))
+            }),
+        );
+        let bind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = bind.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(bind, upstream).await.unwrap() });
+        let app = router(App {
+            telemetry: None,
+            upstream_override: Some(format!("http://{addr}/")),
+            dir: d.path().into(),
+            port: 4319,
+            permits: Arc::new(tokio::sync::Semaphore::new(8)),
+        });
+        let token = std::fs::read_to_string(d.path().join("hub.key")).unwrap();
+        for (uri, body) in [
+            (
+                "/v1/chat/completions",
+                json!({"model":"router/anthropic/claude-opus-5.5",
+                "messages":[{"role":"user","content":"fixture"}],
+                "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}),
+            ),
+            (
+                "/u/v1/speech",
+                json!({"model":"router/anthropic/claude-opus-5.5","input":"fixture"}),
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "localhost:4319")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", token.trim()))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                response.status(),
+                if uri.starts_with("/u/") { 501 } else { 200 }
+            );
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn forwards_native_sse_and_thinking_with_local_auth_isolation() {
         let d = tempfile::tempdir().unwrap();
         config::init(d.path()).unwrap();
