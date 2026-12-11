@@ -724,6 +724,26 @@ mod tests {
         assert!(sync(&d, &h).is_err());
     }
     #[test]
+    fn bailian_plan_check_is_scoped_to_the_token_plan_endpoint() {
+        // The Token Plan endpoint only accepts the documented sk-sp- shape.
+        assert!(validate_bailian_plan_key(BAILIAN_TOKEN_PLAN, "sk-sp-FIXTURE").is_ok());
+        assert!(validate_bailian_plan_key(BAILIAN_TOKEN_PLAN, "sk-ORDINARY_FIXTURE").is_err());
+        assert!(validate_bailian_plan_key(BAILIAN_TOKEN_PLAN, "sk-sp-").is_err());
+        assert!(validate_bailian_plan_key(BAILIAN_TOKEN_PLAN, "").is_err());
+
+        // Both plans issue sk-sp- keys, so Coding Plan and metered bases stay unchecked.
+        for base in [
+            "https://coding.dashscope.aliyuncs.com/v1",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "https://proxy.invalid/v1",
+            "not a url",
+        ] {
+            assert!(validate_bailian_plan_key(base, "sk-sp-FIXTURE").is_ok());
+            assert!(validate_bailian_plan_key(base, "sk-ORDINARY_FIXTURE").is_ok());
+        }
+    }
+
+    #[test]
     fn comment_detection_ignores_strings() {
         assert!(!has_comments(
             r#"{"a":"// not a comment","b":"/* nor this */"}"#
