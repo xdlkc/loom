@@ -73,7 +73,12 @@ pub fn configure(d: &Path, requested: &[String], custom: bool) -> Result<()> {
         None
     } else {
         let chosen = selection(&requested.join(",")).map_err(|_| {
-            eprintln!("供应商可选：zenmux / glm / minimax / deepseek / kimi / longcat / openai；其他供应商用 loom add --custom。");
+            let ids = PRESETS
+                .iter()
+                .map(|preset| preset.id)
+                .collect::<Vec<_>>()
+                .join(" / ");
+            eprintln!("供应商可选：{ids}；其他供应商用 loom add --custom。");
             "unknown provider"
         })?;
         Some(chosen)
@@ -378,7 +383,8 @@ pub async fn interactive_menu(d: &Path) -> Result<()> {
 
         println!("\n请选择操作：");
         println!(
-            "  1. 配置 / 更新预设模型厂商 Key（ZenMux / GLM / MiniMax / DeepSeek / Kimi / LongCat / OpenAI）"
+            "  1. 配置 / 更新预设模型厂商 Key（{} 个预设）",
+            PRESETS.len()
         );
         println!("  2. 添加自定义 HTTPS 兼容厂商");
         println!("  3. 运行环境诊断与真实连通性测试 (doctor --ping)");
