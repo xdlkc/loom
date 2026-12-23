@@ -52,10 +52,10 @@ The console footer reports the build served by the running process. If it differ
 | # | Preset ID | Provider | Required Credential | Typical Models / Catalog |
 | --- | --- | --- | --- | --- |
 | 1 | `zenmux` | ZenMux | Inference API Key | Claude 5.5 series + bundled catalog |
-| 2 | `glm` | GLM Coding Plan | Coding Plan API Key | `glm-5.3`, `glm-5.3-flash`, `glm-5.3-flashx` + bundled catalog |
-| 3 | `minimax` | MiniMax Subscription | Subscription Key | `MiniMax-M3.1-Flash` |
+| 2 | `glm` | GLM Coding Plan | Coding Plan API Key | `glm-5.3`, `glm-5.3-flash`, `glm-5.3-flashx`, `glm-5.4` + bundled catalog |
+| 3 | `minimax` | MiniMax Subscription | Subscription Key | `MiniMax-M3.1-Flash`, `MiniMax-M4` |
 | 4 | `deepseek` | DeepSeek API Wallet | Open Platform API Key | `deepseek-flash`, `deepseek-v4-pro` |
-| 5 | `kimi` | Kimi Code Subscription | Kimi Code API Key | `k3.1-pro`, `k3.1-pro-highspeed` + bundled catalog |
+| 5 | `kimi` | Kimi Code Subscription | Kimi Code API Key | `k3.1-pro`, `k3.1-pro-highspeed`, `k3.2-flash` + bundled catalog |
 | 6 | `longcat` | LongCat Open Platform | LongCat API Key | `LongCat-2.5` |
 | 7 | `openai` | OpenAI Official API | Platform API Key (`sk-...`) | `gpt-5.4-mini`, `gpt-5.4`, `gpt-6.2-sol` + bundled catalog |
 

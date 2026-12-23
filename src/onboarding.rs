@@ -571,7 +571,7 @@ mod tests {
         .unwrap();
         let r = config::read(&t.path().join("providers.json")).unwrap();
         let catalog = config::catalog(&r).unwrap();
-        assert_eq!(catalog.len(), 145);
+        assert_eq!(catalog.len(), 146);
         for m in catalog {
             if m.id.starts_with("openai/")
                 || m.id.starts_with("moonshot/")

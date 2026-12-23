@@ -3,10 +3,11 @@ use crate::config::Result;
 use serde_json::Value;
 use std::sync::LazyLock;
 
-const CATALOGS: [&str; 5] = [
+const CATALOGS: [&str; 6] = [
     include_str!("../catalog/zenmux.json"),
     include_str!("../catalog/glm.json"),
     include_str!("../catalog/kimi.json"),
+    include_str!("../catalog/minimax.json"),
     include_str!("../catalog/openai.json"),
     include_str!("../catalog/qwen-token.json"),
 ];
@@ -215,6 +216,41 @@ mod tests {
         assert!(config::catalog(&r).unwrap().is_empty());
     }
     #[test]
+    fn new_vision_models_supplement_presets_without_replacing_local_choices() {
+        for (provider, id) in [
+            ("glm", "glm-5.4"),
+            ("kimi", "k3.2-flash"),
+            ("minimax", "MiniMax-M4"),
+        ] {
+            let preset = crate::manage::PRESETS
+                .iter()
+                .find(|p| p.id == provider)
+                .unwrap();
+            let mut p = crate::manage::preset_provider(preset, std::path::Path::new("fixture"));
+            let first = p["models"][0].clone();
+            let mut models = p["models"].as_array().unwrap().clone();
+            supplement(&p, &mut models).unwrap();
+            assert_eq!(models[0], first);
+            let found = models.iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(found["input"], json!(["text", "image"]));
+            assert!(found["contextWindow"].as_u64().unwrap() >= 1_000_000);
+            assert!(config::find_provider_model(&p, id).unwrap().is_some());
+
+            let disabled = json!({"id":id,"enabled":false,"name":"My choice"});
+            p["models"].as_array_mut().unwrap().push(disabled.clone());
+            let mut listed = p["models"].as_array().unwrap().clone();
+            supplement(&p, &mut listed).unwrap();
+            assert_eq!(
+                listed.iter().filter(|m| m["id"] == id).collect::<Vec<_>>(),
+                vec![&disabled]
+            );
+            p["includeBundledModels"] = json!(false);
+            let mut local = Vec::new();
+            supplement(&p, &mut local).unwrap();
+            assert!(local.is_empty());
+        }
+    }
+    #[test]
     fn supplements_glm_and_kimi_with_previous_gen_and_lightweight_models() {
         let r = json!({
             "providers": {
@@ -246,6 +282,7 @@ mod tests {
         assert_eq!(glm_models.len(), 11);
         assert!(!glm_models.contains(&"glm/glm-4.6"));
         for expected in [
+            "glm/glm-5.4",
             "glm/glm-5.3",
             "glm/glm-5.3-flash",
             "glm/glm-5.2",
@@ -268,8 +305,9 @@ mod tests {
             .filter(|m| m.id.starts_with("kimi/"))
             .map(|m| m.id.as_str())
             .collect();
-        assert_eq!(kimi_models.len(), 6);
+        assert_eq!(kimi_models.len(), 7);
         for expected in [
+            "kimi/k3.2-flash",
             "kimi/k3.1-pro",
             "kimi/k3.1-pro-highspeed",
             "kimi/k3",
