@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Loom · 本机模型工作台</title>
   <link rel="stylesheet" href="/style.css">
-  <script src="/app.js" defer></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
   <div class="app-layout" id="app-layout">
@@ -127,6 +127,10 @@
     </div>
   </div>
 
+  <dialog id="step-dialog" aria-label="会话步骤详情">
+    <form method="dialog"><button class="btn btn-subtle">返回会话</button></form>
+    <div id="step-content"></div>
+  </dialog>
   <dialog id="detail" aria-labelledby="detail-title">
     <div class="dialog-head">
       <h2 id="detail-title">详情</h2>

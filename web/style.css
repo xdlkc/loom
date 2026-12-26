@@ -33,7 +33,7 @@
 
 body {
   margin: 0;
-  min-width: 360px;
+  min-width: 320px;
   background: var(--bg);
 }
 
@@ -320,6 +320,7 @@ code, pre, .mono {
 }
 
 input[type="text"],
+input[type="search"],
 input[type="password"],
 input[type="url"],
 input[type="number"],
@@ -384,7 +385,13 @@ textarea:focus {
   min-width: 0;
 }
 
+.app-layout:has(.sessions-mode) {
+  height: 100dvh;
+  grid-template-rows: minmax(0, 1fr);
+}
+
 .stage-content.sessions-mode {
+  min-height: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
@@ -1198,6 +1205,33 @@ tbody tr:hover {
   background: var(--surface);
 }
 
+.session-canvas-head > div, .inspector-head h3, .step-head strong {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.session-shell .pagination {
+  margin: 0;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line);
+  padding: 8px 12px;
+  gap: 6px;
+}
+
+.session-shell .pagination span {
+  margin-right: auto;
+}
+
+#step-dialog {
+  padding: 12px;
+  width: min(540px, 96vw);
+}
+
+#step-dialog .session-inspector {
+  border: 0;
+  max-height: 75dvh;
+}
+
 .session-canvas-head {
   padding: 12px 20px;
   border-bottom: 1px solid var(--line);
@@ -1281,9 +1315,10 @@ tbody tr:hover {
 }
 
 .step-num {
-  width: 24px;
+  min-width: 24px;
+  padding: 0 5px;
   height: 24px;
-  border-radius: 50%;
+  border-radius: 12px;
   border: 1px solid var(--line-strong);
   background: var(--surface);
   display: grid;
@@ -1538,18 +1573,8 @@ dialog::backdrop {
   .session-shell {
     grid-template-columns: 260px minmax(0, 1fr);
   }
-  .session-inspector {
+  .session-shell > .session-inspector {
     display: none;
-  }
-  .session-inspector.mobile-open {
-    display: flex;
-    position: fixed;
-    right: 0;
-    top: 64px;
-    bottom: 0;
-    width: min(380px, 92vw);
-    z-index: 40;
-    box-shadow: -12px 0 36px #0000001f;
   }
 }
 
@@ -1562,19 +1587,18 @@ dialog::backdrop {
     height: auto;
     flex-direction: row;
     justify-content: space-between;
-    padding: 8px 12px;
+    padding: 6px;
+    gap: 4px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
     overflow-x: auto;
   }
-  .brand {
-    margin-bottom: 0;
-    width: 36px;
-    height: 36px;
-  }
   .rail-nav {
     flex-direction: row;
     width: auto;
+    gap: 2px;
+    flex: 1;
+    justify-content: space-evenly;
   }
   .rail-bottom {
     margin-top: 0;
@@ -1583,10 +1607,11 @@ dialog::backdrop {
   }
   .rail-btn {
     width: auto;
-    padding: 6px 8px;
+    white-space: nowrap;
+    padding: 6px;
   }
   .rail-version {
-    flex-shrink: 0;
+    display: none;
   }
   .topbar {
     padding: 0 14px;
@@ -1602,11 +1627,56 @@ dialog::backdrop {
   .cards {
     grid-template-columns: 1fr;
   }
+  .workspace {
+    min-height: 0;
+  }
+  .app-layout {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .app-layout:has(.sessions-mode) {
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .topbar-left .crumb, .crumb-sep, .topbar .health-pill {
+    display: none;
+  }
+  .topbar-left h1 {
+    font-size: 16px;
+  }
+  .topbar-actions, .topbar {
+    gap: 6px;
+  }
+  .topbar-actions .btn {
+    padding: 6px 8px;
+    white-space: nowrap;
+  }
+  .rail .brand {
+    display: none;
+  }
   .session-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(148px, 30%) minmax(0, 1fr);
+    overflow-y: auto;
+  }
+  .session-shell:has(.session-sidebar .pagination) {
+    grid-template-rows: minmax(204px, 32%) minmax(0, 1fr);
+  }
+  .session-canvas {
+    min-height: 300px;
+  }
+  .session-sidebar-head, .session-canvas-head {
+    padding: 8px 12px;
+    gap: 5px;
+  }
+  .session-canvas-head .small-note {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .session-scroll {
+    padding: 10px;
   }
   .session-sidebar {
-    max-height: 260px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }

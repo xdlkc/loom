@@ -1,4 +1,4 @@
-'use strict';
+import { buildSessionSteps } from './session-steps.js';
 
 const $ = (s) => document.querySelector(s);
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -45,20 +45,17 @@ const state = {
   sessionDetailData: null,
   sessionView: 'conversation',
   sessionSteps: [],
-  sessionStepSelection: {},
+  sessionStep: 0,
+  searchTimer: null,
   inspectorTab: 'request',
   generation: 0,
   toastTimer: null,
   editingProviderId: null,
 };
 
-const num = (n) =>
-  n == null
-    ? '—'
-    : new Intl.NumberFormat('zh-CN', {
-        notation: n > 999999 ? 'compact' : 'standard',
-        maximumFractionDigits: 1,
-      }).format(n);
+const counts = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+const compact = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 });
+const num = (n) => n == null ? '—' : (n > 999999 ? compact : counts).format(n);
 const pct = (n) => (n == null ? '—' : (n * 100).toFixed(1) + '%');
 const ms = (n) =>
   n == null ? '—' : n >= 1000 ? (n / 1000).toFixed(2) + ' s' : Math.round(n) + ' ms';
@@ -1192,8 +1189,9 @@ function tokenChart(series, bucket, f) {
   return svg;
 }
 
-async function renderOverview(f) {
+async function renderOverview(f, generation) {
   const v = await api('/api/overview?' + qs(f));
+  if (generation !== state.generation) return;
   syncFilterOptions(v.groups);
   const s = v.summary;
   const root = el('div', 'page-stack');
@@ -1417,6 +1415,9 @@ async function renderRequests(f) {
             ms(r.duration_ms),
             r.session
               ? btn('打开轨迹 →', 'link-btn', () => {
+                  state.sessionSearch = r.session;
+                  state.sessionHarness = '';
+                  state.sessionOffset = 0;
                   state.selectedSessionId = r.session;
                   navigate('sessions');
                 })
@@ -1433,114 +1434,6 @@ async function renderRequests(f) {
 }
 
 /* ==================== 6. 三栏会话轨迹工作台 Sessions ==================== */
-
-function extractReadablePayload(v) {
-  if (!v) return '';
-  const m = v.message || v;
-  if (typeof m.content === 'string') return m.content;
-  if (typeof v.text === 'string') return v.text;
-  const parts = m.content || m.parts || v.parts;
-  if (Array.isArray(parts)) {
-    return parts
-      .map((p) => {
-        if (p.type === 'text') return p.text || '';
-        if (p.type === 'thinking' || p.type === 'reasoning') {
-          return '【思考】\n' + (p.thinking || p.text || '');
-        }
-        if (p.type === 'tool' && p.state) {
-          const s = p.state;
-          const out = Array.isArray(s.content)
-            ? s.content.map((x) => x.text || JSON.stringify(x)).join('\n')
-            : typeof s.content === 'string'
-              ? s.content
-              : JSON.stringify(s.content ?? s.error ?? null, null, 2);
-          return `【工具 ${p.name || ''} · ${s.status || ''}】\n输入:\n${JSON.stringify(s.input ?? {}, null, 2)}\n结果:\n${out}`;
-        }
-        if (['tool_use', 'toolCall', 'tool', 'tool-call'].includes(p.type)) {
-          return `【调用工具 ${p.name || p.toolName || p.tool || ''}】\n${JSON.stringify(
-            p.input || p.arguments || p.state || p,
-            null,
-            2,
-          )}`;
-        }
-        if (['tool_result', 'toolResult', 'tool-result'].includes(p.type)) {
-          return `【工具返回】\n${JSON.stringify(p.content ?? p.output ?? p, null, 2)}`;
-        }
-        return JSON.stringify(p, null, 2);
-      })
-      .filter(Boolean)
-      .join('\n\n');
-  }
-  return JSON.stringify(v, null, 2);
-}
-
-function buildSessionSteps(detail) {
-  const events = detail.events || [];
-  const requests = detail.requests || [];
-  const reqByResp = new Map();
-  let reqCursor = 0;
-  for (const r of requests) {
-    if (r.id) reqByResp.set(r.id, r);
-  }
-
-  if (!events.length && requests.length) {
-    return requests.map((r, i) => ({
-      index: i + 1,
-      kind: 'model',
-      title: `网关请求 · ${r.model || r.id}`,
-      role: 'gateway',
-      timestamp: r.started,
-      status: r.status,
-      model: r.model || '未识别模型',
-      text: `输入 ${num(r.input)} / 输出 ${num(r.output)} / 缓存读 ${num(r.cache_read)} Tokens`,
-      requestId: r.id,
-      linkedRequest: r,
-      raw: r,
-    }));
-  }
-
-  return events.map((e, i) => {
-    const p = e.payload || {};
-    const role = p.message?.role || e.kind || 'event';
-    const text = extractReadablePayload(p);
-    const parts = p.message?.content || p.message?.parts || p.parts || [];
-    const hasTool =
-      e.kind.includes('tool') ||
-      role === 'toolResult' ||
-      (Array.isArray(parts) &&
-        parts.some((x) =>
-          ['tool_use', 'toolCall', 'tool', 'tool-call', 'tool_result', 'toolResult', 'tool-result'].includes(
-            x.type,
-          ),
-        ));
-    let linkedRequest = null;
-    if ((role === 'assistant' || e.kind === 'assistant') && reqCursor < requests.length) {
-      linkedRequest = requests[reqCursor++];
-    }
-    const title =
-      role === 'user'
-        ? '用户输入'
-        : hasTool
-          ? `工具交互 (${role})`
-          : role === 'assistant'
-            ? `模型响应${linkedRequest?.model ? ' · ' + linkedRequest.model : ''}`
-            : `事件 · ${e.kind}`;
-
-    return {
-      index: i + 1,
-      kind: hasTool ? 'tool' : role === 'user' ? 'user' : 'model',
-      title,
-      role,
-      timestamp: e.timestamp,
-      status: e.kind === 'import_error' ? 'failed' : linkedRequest?.status || 'success',
-      model: linkedRequest?.model || null,
-      text,
-      requestId: linkedRequest?.id || null,
-      linkedRequest,
-      raw: e,
-    };
-  });
-}
 
 function waterfallBarSvg(step, minTs, spanMs) {
   const svg = svgEl('svg', {
@@ -1579,19 +1472,23 @@ function renderSessionWorkspace() {
   const searchRow = el('div', 'session-search-row');
   const searchInput = el('input');
   searchInput.id = 'session-search';
-  searchInput.type = 'text';
   searchInput.placeholder = '搜索标题或 ID（/ 聚焦）';
   searchInput.value = state.sessionSearch;
   searchInput.setAttribute('aria-label', '搜索会话');
-  let searchTimer = null;
-  searchInput.addEventListener('input', () => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      state.sessionSearch = searchInput.value;
-      state.sessionOffset = 0;
-      refresh();
-    }, 320);
-  });
+  const scheduleSearch = (event) => {
+    clearTimeout(state.searchTimer);
+    // Invalidate even before the debounce fires so an old response cannot replace the input.
+    ++state.generation;
+    state.sessionSearch = searchInput.value;
+    state.sessionOffset = 0;
+    if (!event.isComposing && event.type !== 'compositionstart') {
+      state.searchTimer = setTimeout(refresh, 280);
+    }
+  };
+  searchInput.type = 'search';
+  searchInput.addEventListener('compositionstart', scheduleSearch);
+  searchInput.addEventListener('compositionend', scheduleSearch);
+  searchInput.addEventListener('input', scheduleSearch);
 
   const harnessSelect = el('select');
   harnessSelect.setAttribute('aria-label', '筛选客户端');
@@ -1643,9 +1540,9 @@ function renderSessionWorkspace() {
           cov,
         ),
       );
+      item.setAttribute('aria-pressed', String(selected));
       item.addEventListener('click', () => {
-        state.selectedSessionId = s.id;
-        refresh();
+        if (!selected) showSessionPage(s.id, 0);
       });
       add(listWrap, item);
     }
@@ -1675,12 +1572,7 @@ function renderSessionWorkspace() {
 
   const s = detail.session;
   const steps = state.sessionSteps;
-  const currentIdx = Math.min(
-    Math.max(0, state.sessionStepSelection[s.id] ?? 0),
-    Math.max(0, steps.length - 1),
-  );
-  const activeStep = steps[currentIdx] || null;
-
+  const currentIdx = state.sessionStep;
   const canvas = el('section', 'session-canvas');
   const cHead = add(
     el('div', 'session-canvas-head'),
@@ -1691,7 +1583,7 @@ function renderSessionWorkspace() {
     ),
     add(
       el('div', 'vendor-meta'),
-      pill(`${steps.length} 步骤`, 'neutral'),
+      pill(`${num(detail.total_events || steps.length)} 步骤`, 'neutral'),
       pill(`${detail.requests.length} 个网关请求`, ''),
     ),
   );
@@ -1722,7 +1614,7 @@ function renderSessionWorkspace() {
         'article',
         `step-card ${isSelected ? 'selected' : ''} ${st.status === 'failed' ? 'is-error' : ''}`,
       );
-      card.dataset.stepIndex = String(i);
+      bindStep(card, i);
       const sHead = add(
         el('div', 'step-head'),
         el('span', 'step-num', st.index),
@@ -1742,10 +1634,6 @@ function renderSessionWorkspace() {
       }
       const body = el('div', 'step-body-text', st.text || '（无正文内容，见右侧原始事件）');
       add(card, sHead, body);
-      card.addEventListener('click', () => {
-        state.sessionStepSelection[s.id] = i;
-        refreshSessionViewOnly();
-      });
       add(scroll, card);
     }
   } else {
@@ -1756,10 +1644,7 @@ function renderSessionWorkspace() {
     for (let i = 0; i < steps.length; i++) {
       const st = steps[i];
       const item = el('div', `waterfall-item ${i === currentIdx ? 'selected' : ''}`);
-      item.addEventListener('click', () => {
-        state.sessionStepSelection[s.id] = i;
-        refreshSessionViewOnly();
-      });
+      bindStep(item, i);
       add(
         item,
         el('div', 'small-note', `#${st.index} ${st.title}`),
@@ -1775,9 +1660,63 @@ function renderSessionWorkspace() {
     );
   }
   add(canvas, cHead, tabs, scroll);
-  add(shell, canvas);
+  if (detail.total_events > 100) {
+    const pager = paginationEl(detail.offset, detail.total_events, 100, offset => showSessionPage(s.id, offset));
+    pager.setAttribute('aria-label', '会话事件分页');
+    add(canvas, pager);
+  }
+  add(shell, canvas, renderInspector());
+  return shell;
+}
 
-  // Right Pane: Step Inspector
+function bindStep(node, index) {
+  node.dataset.stepIndex = String(index);
+  node.tabIndex = 0;
+  node.setAttribute('role', 'button');
+  node.setAttribute('aria-pressed', String(index === state.sessionStep));
+  node.addEventListener('click', () => selectStep(index, true));
+  node.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      selectStep(index, true);
+    }
+  });
+}
+
+function selectStep(index, open = false) {
+  if (!state.sessionSteps[index]) return;
+  state.sessionStep = index;
+  const dialog = $('#step-dialog');
+  const node = $(`[data-step-index="${index}"]`);
+  const previous = $('[data-step-index].selected');
+  previous?.classList.remove('selected');
+  previous?.setAttribute('aria-pressed', 'false');
+  node?.classList.add('selected');
+  node?.setAttribute('aria-pressed', 'true');
+  if (!dialog.open && (!open || document.activeElement !== node)) {
+    node?.scrollIntoView({ block: 'nearest' });
+  }
+  // Updating a step must not reconstruct the whole transcript or lose its scroll position.
+  const active = document.activeElement;
+  const inspector = active?.closest('.session-inspector');
+  const focusIndex = inspector ? [...inspector.querySelectorAll('button')].indexOf(active) : -1;
+  $('#content .session-inspector')?.replaceWith(renderInspector());
+  if (dialog.open || (open && matchMedia('(max-width: 1180px)').matches)) {
+    $('#step-content').replaceChildren(renderInspector());
+    if (!dialog.open) dialog.showModal();
+  }
+  if (focusIndex >= 0) {
+    const root = dialog.open ? dialog : $('#content');
+    const buttons = root.querySelectorAll('.session-inspector button');
+    const index = buttons[focusIndex]?.disabled && focusIndex < 2 ? 1 - focusIndex : focusIndex;
+    buttons[index]?.focus({ preventScroll: true });
+  }
+}
+
+function renderInspector() {
+  const steps = state.sessionSteps;
+  const currentIdx = state.sessionStep;
+  const activeStep = steps[currentIdx];
   const inspector = el('aside', 'session-inspector');
   if (!activeStep) {
     add(inspector, el('div', 'empty', '暂无可检视步骤'));
@@ -1787,20 +1726,15 @@ function renderSessionWorkspace() {
       el('h3', '', `步骤 ${activeStep.index} · ${activeStep.title}`),
       add(
         el('div', 'provider-actions'),
-        btn('←', 'btn btn-sm', () => {
-          if (currentIdx > 0) {
-            state.sessionStepSelection[s.id] = currentIdx - 1;
-            refreshSessionViewOnly();
-          }
-        }),
-        btn('→', 'btn btn-sm', () => {
-          if (currentIdx < steps.length - 1) {
-            state.sessionStepSelection[s.id] = currentIdx + 1;
-            refreshSessionViewOnly();
-          }
-        }),
+        btn('←', 'btn btn-sm', () => selectStep(currentIdx - 1)),
+        btn('→', 'btn btn-sm', () => selectStep(currentIdx + 1)),
       ),
     );
+    const [prev, next] = iHead.querySelectorAll('button');
+    prev.disabled = currentIdx === 0;
+    next.disabled = currentIdx === steps.length - 1;
+    prev.setAttribute('aria-label', '上一步');
+    next.setAttribute('aria-label', '下一步');
     const iTabs = el('div', 'inspector-tabs');
     for (const [id, label] of [
       ['request', '详情与关联'],
@@ -1811,7 +1745,7 @@ function renderSessionWorkspace() {
         iTabs,
         btn(label, `tab-btn ${state.inspectorTab === id ? 'active' : ''}`, () => {
           state.inspectorTab = id;
-          refreshSessionViewOnly();
+          selectStep(currentIdx);
         }),
       );
     }
@@ -1853,46 +1787,60 @@ function renderSessionWorkspace() {
     }
     add(inspector, iHead, iTabs, iBody);
   }
-  add(shell, inspector);
-  return shell;
+  return inspector;
+}
+
+function mountSessions(node, keepListPosition = false) {
+  const content = $('#content');
+  const input = $('#session-search');
+  const cursor = input && input === document.activeElement
+    ? [input.selectionStart, input.selectionEnd] : null;
+  const top = keepListPosition ? $('.session-list')?.scrollTop : 0;
+  content.className = 'stage-content sessions-mode';
+  content.replaceChildren(node);
+  $('.session-list').scrollTop = top || 0;
+  if (cursor) {
+    $('#session-search').focus({ preventScroll: true });
+    $('#session-search').setSelectionRange(...cursor);
+  }
 }
 
 function refreshSessionViewOnly() {
-  if (state.page !== 'sessions') return;
-  const content = $('#content');
-  content.className = 'stage-content sessions-mode';
-  content.replaceChildren(renderSessionWorkspace());
+  if (state.page === 'sessions') mountSessions(renderSessionWorkspace(), true);
 }
 
-async function renderSessions() {
-  const list = await api(
-    '/api/sessions?' +
-      qs({
-        harness: state.sessionHarness,
-        q: state.sessionSearch,
-        offset: state.sessionOffset,
-      }),
-  );
+async function fetchSession(list, id, offset, generation) {
+  const detail = id ? await api('/api/sessions/' + encodeURIComponent(id) + '?offset=' + offset) : null;
+  if (generation !== state.generation) return;
+  const steps = detail ? buildSessionSteps(detail, num) : [];
+  const samePage = id === state.sessionDetailData?.session.id && offset === state.sessionDetailData.offset;
+  state.sessionStep = samePage ? Math.min(state.sessionStep, Math.max(0, steps.length - 1)) : 0;
   state.sessionListData = list;
-  if (list.items.length) {
-    const exists = list.items.some((s) => s.id === state.selectedSessionId);
-    if (!exists) {
-      state.selectedSessionId = list.items[0].id;
-    }
-  } else {
-    state.selectedSessionId = null;
-    state.sessionDetailData = null;
-    state.sessionSteps = [];
-  }
-
-  if (state.selectedSessionId) {
-    const detail = await api(
-      '/api/sessions/' + encodeURIComponent(state.selectedSessionId) + '?offset=0',
-    );
-    state.sessionDetailData = detail;
-    state.sessionSteps = buildSessionSteps(detail);
-  }
+  state.selectedSessionId = id;
+  state.sessionDetailData = detail;
+  state.sessionSteps = steps;
   return renderSessionWorkspace();
+}
+
+async function showSessionPage(id, offset) {
+  const generation = ++state.generation;
+  clearError();
+  try {
+    const node = await fetchSession(state.sessionListData, id, offset, generation);
+    if (generation === state.generation) mountSessions(node, true);
+  } catch (err) {
+    if (generation === state.generation) showError(err);
+  }
+}
+
+async function renderSessions(generation) {
+  const list = await api('/api/sessions?' + qs({
+    harness: state.sessionHarness, q: state.sessionSearch, offset: state.sessionOffset,
+  }));
+  if (generation !== state.generation) return;
+  const id = list.items.find(s => s.id === state.selectedSessionId)?.id ?? list.items[0]?.id ?? null;
+  const offset = id && id === state.sessionDetailData?.session.id ? state.sessionDetailData.offset : 0;
+  return fetchSession(list, id, offset, generation);
 }
 
 /* ==================== 7. 采集与保留设置 Settings ==================== */
@@ -1999,25 +1947,30 @@ async function refresh() {
   $('#filters').hidden = !showTopFilters;
 
   try {
-    if (showTopFilters && !state.groups.length) {
+    if (state.page === 'requests' && !state.groups.length) {
       const ov = await api('/api/overview?' + qs(filters()));
+      if (generation !== state.generation) return;
       syncFilterOptions(ov.groups);
     }
     const handlers = {
       onboarding: renderOnboarding,
       providers: renderProviders,
       integrations: renderIntegrations,
-      overview: () => renderOverview(filters()),
+      overview: () => renderOverview(filters(), generation),
       requests: () => renderRequests(filters()),
-      sessions: renderSessions,
+      sessions: () => renderSessions(generation),
       settings: renderSettings,
     };
     const node = await (handlers[state.page] || renderOnboarding)();
     if (generation !== state.generation) return;
 
     const content = $('#content');
-    content.className = state.page === 'sessions' ? 'stage-content sessions-mode' : 'stage-content';
-    content.replaceChildren(node);
+    if (state.page === 'sessions') {
+      mountSessions(node);
+    } else {
+      content.className = 'stage-content';
+      content.replaceChildren(node);
+    }
     $('#updated').textContent = '更新于 ' + timeOnly(Date.now());
   } catch (err) {
     if (generation === state.generation) {
@@ -2027,6 +1980,8 @@ async function refresh() {
 }
 
 function navigate(page) {
+  clearTimeout(state.searchTimer);
+  $('#step-dialog').close();
   state.page = PAGE_TITLES[page] ? page : 'onboarding';
   state.offset = 0;
   $('#title').textContent = PAGE_TITLES[state.page];
@@ -2052,6 +2007,7 @@ document.querySelectorAll('.rail-btn[data-page]').forEach((b) => {
 });
 
 $('#refresh').addEventListener('click', refresh);
+$('#step-dialog').addEventListener('close', () => $('#step-content').replaceChildren());
 $('#close-detail').addEventListener('click', () => $('#detail').close());
 $('#close-provider-dialog').addEventListener('click', () => $('#provider-dialog').close());
 $('#cancel-provider-dialog').addEventListener('click', () => $('#provider-dialog').close());
@@ -2118,8 +2074,8 @@ window.addEventListener('hashchange', () => {
 });
 
 window.addEventListener('keydown', (e) => {
-  if (e.target && e.target.matches('input,textarea,select')) return;
-  if (state.page === 'sessions' && e.key === '/') {
+  if (e.target?.matches('input,textarea,select') || $('#detail').open) return;
+  if (state.page === 'sessions' && e.key === '/' && !$('#step-dialog').open) {
     e.preventDefault();
     $('#session-search')?.focus();
   }
@@ -2128,12 +2084,7 @@ window.addEventListener('keydown', (e) => {
     const steps = state.sessionSteps;
     if (!detail || !steps.length) return;
     e.preventDefault();
-    const cur = state.sessionStepSelection[detail.session.id] ?? 0;
-    const next = e.key === 'ArrowDown' ? cur + 1 : cur - 1;
-    if (next >= 0 && next < steps.length) {
-      state.sessionStepSelection[detail.session.id] = next;
-      refreshSessionViewOnly();
-    }
+    selectStep(state.sessionStep + (e.key === 'ArrowDown' ? 1 : -1), true);
   }
 });
 

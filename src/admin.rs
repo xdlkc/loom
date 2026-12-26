@@ -135,6 +135,12 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
             include_str!("../web/index.html"),
         )
             .into_response()
+    } else if method == "GET" && path == "/session-steps.js" {
+        (
+            [("content-type", "text/javascript; charset=utf-8")],
+            include_str!("../web/session-steps.js"),
+        )
+            .into_response()
     } else if method == "GET" && path == "/app.js" {
         (
             [("content-type", "application/javascript; charset=utf-8")],
@@ -356,8 +362,8 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                     ("GET","/api/settings")=>Ok(json!({"capture_bodies":store.setting("capture_bodies",json!(true)),"retention_days":store.setting("retention_days",json!(30)),"import_sessions":store.setting("import_sessions",json!(true)),"last_import":store.setting("last_import",Value::Null),"version":env!("CARGO_PKG_VERSION"),"database_bytes":std::fs::metadata(store.dir.join("traces.sqlite3")).map(|m|m.len()).unwrap_or(0)})),
                     ("POST","/api/import")=>harness::import(&store,&home,&data),
                     ("POST","/api/prune")=>Ok(json!({"removed_requests":store.retention()?})),
-                    _ if operation=="GET"&&route.starts_with("/api/requests/")=>store.request(route.trim_start_matches("/api/requests/")),
-                    _ if operation=="GET"&&route.starts_with("/api/sessions/")=>store.session(route.trim_start_matches("/api/sessions/"),f.offset),
+                    _ if operation=="GET"&&route.starts_with("/api/requests/")=>store.request(&percent_encoding::percent_decode_str(&route["/api/requests/".len()..]).decode_utf8()?),
+                    _ if operation=="GET"&&route.starts_with("/api/sessions/")=>store.session(&percent_encoding::percent_decode_str(&route["/api/sessions/".len()..]).decode_utf8()?,f.offset),
                     _=>Err("NOT_FOUND".into())
                 }
             }).await;
@@ -475,6 +481,10 @@ mod tests {
         config::init(&d).unwrap();
         let key = std::fs::read_to_string(d.join("hub.key")).unwrap();
         let store = Store::open(&d).unwrap();
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO sessions(id,harness,native_id,started,updated,coverage) VALUES(?1,'pi','测试+%2F',1,1,'native')",
+            ["pi:测试+%2F"],
+        ).unwrap();
         let app = router(App::new_with_home(d, h, store, 4320, 4319));
         assert_eq!(
             app.clone()
@@ -554,6 +564,22 @@ mod tests {
         assert_eq!(response.status(), 200);
         let data = to_bytes(response.into_body(), 65536).await.unwrap();
         assert!(!String::from_utf8_lossy(&data).contains(key.trim()));
+        // Browser encodeURIComponent encodes the colon in every native session id.
+        let mut detail = request(
+            "GET",
+            "/api/sessions/pi%3A%E6%B5%8B%E8%AF%95%2B%252F?offset=0",
+            None,
+            None,
+            Value::Null,
+        );
+        detail
+            .headers_mut()
+            .insert("cookie", cookie.split(';').next().unwrap().parse().unwrap());
+        let response = app.clone().oneshot(detail).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let data: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(data["session"]["id"], "pi:测试+%2F");
         let mut bad = request("GET", "/api/overview", None, None, Value::Null);
         bad.headers_mut()
             .insert("host", "attacker.invalid:4320".parse().unwrap());

@@ -254,6 +254,8 @@ CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, started INTEGER NOT NUL
 CREATE INDEX IF NOT EXISTS req_time ON requests(started); CREATE INDEX IF NOT EXISTS req_dimension ON requests(provider,model,harness);CREATE INDEX IF NOT EXISTS req_session ON requests(session);CREATE INDEX IF NOT EXISTS req_response ON requests(response_id);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,harness TEXT NOT NULL,native_id TEXT NOT NULL,title TEXT,cwd TEXT,parent TEXT,started INTEGER,updated INTEGER,source TEXT,coverage TEXT NOT NULL DEFAULT 'native', UNIQUE(harness,native_id));
 CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,session TEXT NOT NULL,parent TEXT,ts INTEGER NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL,response_id TEXT,ordinal INTEGER NOT NULL DEFAULT 0);CREATE INDEX IF NOT EXISTS evt_session ON events(session,ts);
+CREATE INDEX IF NOT EXISTS evt_response ON events(response_id) WHERE response_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS sessions_recent ON sessions(updated DESC,id);
 CREATE TABLE IF NOT EXISTS imports(path TEXT PRIMARY KEY,modified INTEGER,size INTEGER,offset INTEGER,session TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
         // Entries left in flight by a crash are explicitly incomplete, never successful.
@@ -722,8 +724,8 @@ impl Store {
 impl Store {
     pub fn sessions(&self, harness: &str, search: &str, offset: u32) -> Result<Value> {
         let c = self.conn.lock().map_err(|_| "trace lock")?;
-        let count:i64=c.query_row("SELECT COUNT(*) FROM sessions WHERE (?1='' OR harness=?1) AND (?2='' OR instr(lower(COALESCE(title,'')||native_id),lower(?2))>0)",params![harness,search],|r|r.get(0))?;
-        let mut q=c.prepare("SELECT s.id,s.harness,s.native_id,s.title,s.cwd,s.parent,s.started,s.updated,s.coverage,(SELECT COUNT(*) FROM events WHERE session=s.id),(SELECT COUNT(*) FROM requests WHERE session=s.id) FROM sessions s WHERE (?1='' OR harness=?1) AND (?2='' OR instr(lower(COALESCE(title,'')||native_id),lower(?2))>0) ORDER BY s.updated DESC,s.id LIMIT 50 OFFSET ?3")?;
+        let count:i64=c.query_row("SELECT COUNT(*) FROM sessions WHERE (?1='' OR harness=?1) AND (?2='' OR instr(lower(title),lower(?2))>0 OR instr(lower(id),lower(?2))>0)",params![harness,search],|r|r.get(0))?;
+        let mut q=c.prepare("SELECT s.id,s.harness,s.native_id,s.title,s.cwd,s.parent,s.started,s.updated,s.coverage,(SELECT COUNT(*) FROM events WHERE session=s.id),(SELECT COUNT(*) FROM requests WHERE session=s.id) FROM sessions s WHERE (?1='' OR harness=?1) AND (?2='' OR instr(lower(title),lower(?2))>0 OR instr(lower(id),lower(?2))>0) ORDER BY s.updated DESC,s.id LIMIT 50 OFFSET ?3")?;
         let rows=q.query_map(params![harness,search,offset.min(1000000)],|r|Ok(json!({"id":r.get::<_,String>(0)?,"harness":r.get::<_,String>(1)?,"native_id":r.get::<_,String>(2)?,"title":r.get::<_,Option<String>>(3)?,"cwd":r.get::<_,Option<String>>(4)?,"parent":r.get::<_,Option<String>>(5)?,"started":r.get::<_,i64>(6)?,"updated":r.get::<_,i64>(7)?,"coverage":r.get::<_,String>(8)?,"events":r.get::<_,i64>(9)?,"requests":r.get::<_,i64>(10)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         Ok(json!({"total":count,"items":rows}))
     }
@@ -736,8 +738,8 @@ impl Store {
             })?;
         let mut q=c.prepare("SELECT id,parent,ts,kind,payload,response_id FROM events WHERE session=?1 ORDER BY ts,ordinal,id LIMIT 100 OFFSET ?2")?;
         let events=q.query_map(params![id,offset.min(1000000)],|r|Ok(json!({"id":r.get::<_,String>(0)?,"parent":r.get::<_,Option<String>>(1)?,"timestamp":r.get::<_,i64>(2)?,"kind":r.get::<_,String>(3)?,"payload":serde_json::from_str::<Value>(&r.get::<_,String>(4)?).unwrap_or(Value::Null),"response_id":r.get::<_,Option<String>>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
-        let mut q=c.prepare("SELECT id,started,model,status,input,output,cache_read,cache_write FROM requests WHERE session=?1 ORDER BY started,id")?;
-        let requests=q.query_map([id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"started":r.get::<_,i64>(1)?,"model":r.get::<_,Option<String>>(2)?,"status":r.get::<_,String>(3)?,"input":r.get::<_,Option<i64>>(4)?,"output":r.get::<_,Option<i64>>(5)?,"cache_read":r.get::<_,Option<i64>>(6)?,"cache_write":r.get::<_,Option<i64>>(7)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut q=c.prepare("SELECT id,started,model,status,input,output,cache_read,cache_write,response_id FROM requests WHERE session=?1 ORDER BY started,id")?;
+        let requests=q.query_map([id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"started":r.get::<_,i64>(1)?,"model":r.get::<_,Option<String>>(2)?,"status":r.get::<_,String>(3)?,"input":r.get::<_,Option<i64>>(4)?,"output":r.get::<_,Option<i64>>(5)?,"cache_read":r.get::<_,Option<i64>>(6)?,"cache_write":r.get::<_,Option<i64>>(7)?,"response_id":r.get::<_,Option<String>>(8)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         Ok(
             json!({"session":metadata,"events":events,"total_events":count,"offset":offset,"requests":requests}),
         )
@@ -896,6 +898,10 @@ mod correlation_tests {
                     .unwrap();
             }
             let v = s.request(&f.record.id).unwrap();
+            assert_eq!(s.sessions("", session, 0).unwrap()["total"], 1);
+            let detail = s.session(session, 0).unwrap();
+            assert_eq!(detail["requests"][0]["response_id"], response);
+            assert_eq!(detail["events"][0]["response_id"], response);
             assert_eq!(v["session"], session);
             assert_eq!(v["harness"], "pi");
         }
