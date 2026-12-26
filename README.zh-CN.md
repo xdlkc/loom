@@ -52,10 +52,10 @@ loom --version                        # 包版本、Git 提交和 UTC 构建时�
 | 编号 | 预设 ID | 供应商 | 所需凭据 | 默认模型 / 目录 |
 | --- | --- | --- | --- | --- |
 | 1 | `zenmux` | ZenMux | 推理 API Key | Claude 5.5 系列 + 内置公共目录 |
-| 2 | `glm` | GLM 国内 Coding Plan | 套餐 API Key | `glm-5.3`、`glm-5.3-flash`、`glm-5.3-flashx` + 公共目录 |
-| 3 | `minimax` | MiniMax 国内订阅 | 订阅 Key | `MiniMax-M3.1-Flash` |
+| 2 | `glm` | GLM 国内 Coding Plan | 套餐 API Key | `glm-5.3`、`glm-5.3-flash`、`glm-5.3-flashx`、`glm-5.4` + 公共目录 |
+| 3 | `minimax` | MiniMax 国内订阅 | 订阅 Key | `MiniMax-M3.1-Flash`、`MiniMax-M4` |
 | 4 | `deepseek` | DeepSeek API 钱包 | 开放平台 API Key | `deepseek-flash`、`deepseek-v4-pro` |
-| 5 | `kimi` | Kimi Code 国内订阅 | Kimi Code API Key | `k3.1-pro`、`k3.1-pro-highspeed` + 公共目录 |
+| 5 | `kimi` | Kimi Code 国内订阅 | Kimi Code API Key | `k3.1-pro`、`k3.1-pro-highspeed`、`k3.2-flash` + 公共目录 |
 | 6 | `longcat` | LongCat 美团开放平台 | LongCat API Key | `LongCat-2.5` |
 | 7 | `openai` | OpenAI 官方 API | 平台 API Key（`sk-...`） | `gpt-5.4-mini`、`gpt-5.4`、`gpt-6.2-sol` + 公共目录 |
 

@@ -48,6 +48,14 @@
       "maxTokens": 32768,
       "input": ["text", "image"],
       "reasoning": true
+    },
+    {
+      "id": "k3.2-flash",
+      "name": "Kimi K3.2 Flash",
+      "contextWindow": 1048576,
+      "maxTokens": 32768,
+      "input": ["text", "image"],
+      "reasoning": true
     }
   ]
 }
